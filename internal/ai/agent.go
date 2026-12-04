@@ -103,6 +103,7 @@ type UsageTracker struct {
 	OutputTokens    int
 	CacheHits       int
 	ReportedCostUSD float64 // sum of per-call ReportedCostUSD (0 if no provider reports cost)
+	AICredits       float64 // sum of per-call AICredits (copilot-cli)
 	Calls           int     // number of API calls
 	TruncatedCalls  int     // calls that stopped on a turn limit
 }
@@ -115,6 +116,7 @@ func (t *UsageTracker) Add(u TokenUsage) {
 	t.OutputTokens += u.OutputTokens
 	t.CacheHits += u.CacheHits
 	t.ReportedCostUSD += u.ReportedCostUSD
+	t.AICredits += u.AICredits
 	t.Calls++
 	t.TruncatedCalls += u.TruncatedCalls
 }
@@ -128,6 +130,7 @@ func (t *UsageTracker) Snapshot() UsageTracker {
 		OutputTokens:    t.OutputTokens,
 		CacheHits:       t.CacheHits,
 		ReportedCostUSD: t.ReportedCostUSD,
+		AICredits:       t.AICredits,
 		Calls:           t.Calls,
 		TruncatedCalls:  t.TruncatedCalls,
 	}
@@ -141,6 +144,7 @@ func (t *UsageTracker) Reset() {
 	t.OutputTokens = 0
 	t.CacheHits = 0
 	t.ReportedCostUSD = 0
+	t.AICredits = 0
 	t.Calls = 0
 	t.TruncatedCalls = 0
 }
@@ -181,6 +185,7 @@ func (a *Agent) Usage() TokenUsage {
 		OutputTokens:    s.OutputTokens,
 		CacheHits:       s.CacheHits,
 		ReportedCostUSD: s.ReportedCostUSD,
+		AICredits:       s.AICredits,
 		Calls:           s.Calls,
 		TruncatedCalls:  s.TruncatedCalls,
 	}

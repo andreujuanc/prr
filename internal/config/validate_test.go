@@ -133,6 +133,37 @@ func TestApplyEnvOverrides_OneSlotOnly(t *testing.T) {
 	}
 }
 
+// The CI workflow has no config file: models, per-slot effort and the
+// Copilot credit cap must all be settable from the environment, and an
+// org-specific Copilot model ID must validate even though prr does not
+// list it.
+func TestApplyEnvOverrides_CopilotCLIHeadless(t *testing.T) {
+	t.Setenv("PRR_REVIEW_MODEL", "copilot-cli/gpt-6.2-sol")
+	t.Setenv("PRR_AOI_MODEL", "copilot-cli/some-org-only-model")
+	t.Setenv("PRR_REVIEW_EFFORT", "medium")
+	t.Setenv("PRR_AOI_EFFORT", "low")
+	t.Setenv("PRR_COPILOT_MAX_AI_CREDITS", "60")
+	c := &Config{}
+	c.ApplyEnvOverrides()
+	if c.StrongEffort != "medium" || c.FastEffort != "low" {
+		t.Errorf("efforts = %q/%q, want medium/low", c.StrongEffort, c.FastEffort)
+	}
+	if got := c.ProviderConfigFor("copilot-cli").MaxAICredits; got != 60 {
+		t.Errorf("MaxAICredits = %d, want 60", got)
+	}
+	if err := c.Validate(); err != nil {
+		t.Errorf("Validate() = %v, want nil (copilot-cli is keyless and accepts unlisted models)", err)
+	}
+
+	// A malformed cap is ignored (with a warning), like PRR_CLAUDE_EFFORT.
+	t.Setenv("PRR_COPILOT_MAX_AI_CREDITS", "lots")
+	c = &Config{}
+	c.ApplyEnvOverrides()
+	if got := c.ProviderConfigFor("copilot-cli").MaxAICredits; got != 0 {
+		t.Errorf("MaxAICredits = %d, want 0 for a malformed value", got)
+	}
+}
+
 // Saving a fresh config must not write values the user never chose: the
 // in-memory parallel_reviews default stays out of the file.
 func TestSaveTo_DoesNotWriteParallelReviewsDefault(t *testing.T) {

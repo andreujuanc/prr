@@ -67,7 +67,9 @@ type Config struct {
 
 	// StrongEffort and FastEffort pin the reasoning-effort level for the
 	// corresponding model slot, on providers that expose one (currently
-	// claude-code's --effort: low, medium, high, xhigh, max).
+	// claude-code's --effort: low, medium, high, xhigh, max; and
+	// copilot-cli's --reasoning-effort: none, minimal, low, medium, high,
+	// xhigh, max).
 	//
 	// Effort belongs to the slot rather than the provider because the two
 	// lanes want different values for the same model: deep review pays for
@@ -77,9 +79,17 @@ type Config struct {
 	//
 	// Empty means "use the built-in default for that slot" — see
 	// DefaultFastEffort and, for the strong slot, claude-code's per-model
-	// default. PRR_CLAUDE_EFFORT overrides both.
+	// default. PRR_REVIEW_EFFORT / PRR_AOI_EFFORT override them per run
+	// (the no-config path for CI); PRR_CLAUDE_EFFORT overrides both for
+	// claude-code.
 	StrongEffort string `json:"strong_effort,omitempty"`
 	FastEffort   string `json:"fast_effort,omitempty"`
+
+	// PostMinSeverity is the posting threshold for `prr review --post` /
+	// `--ci`: findings below it go into a collapsed list in the review
+	// body instead of inline comments. Empty posts everything inline.
+	// The --post-min-severity flag and PRR_POST_MIN_SEVERITY override it.
+	PostMinSeverity string `json:"post_min_severity,omitempty"`
 
 	Theme           string                    `json:"theme,omitempty"`            // UI theme ID
 	ParallelReviews int                       `json:"parallel_reviews,omitempty"` // number of concurrent batch reviews (default 3)
@@ -94,7 +104,7 @@ type ProviderConfig struct {
 	BaseURL string `json:"base_url,omitempty"` // optional endpoint override
 
 	// UseCLI marks providers whose auth and invocation are delegated to
-	// an external CLI binary (currently only claude-code). It's a
+	// an external CLI binary (claude-code, copilot-cli). It's a
 	// documentation marker rather than a switch — the actual detection
 	// uses exec.LookPath at runtime via KeylessProviderAvailable. The
 	// wizard writes UseCLI:true so the user sees their selection
@@ -107,6 +117,11 @@ type ProviderConfig struct {
 	// which is the CLI's own behaviour and lets one review call explore
 	// without bound. Raise this if a run reports truncated calls.
 	MaxTurns int `json:"max_turns,omitempty"`
+
+	// MaxAICredits caps the AI credits of one copilot-cli call (one CLI
+	// session) via --max-ai-credits. 0 means no cap; the CLI rejects
+	// values below 30. PRR_COPILOT_MAX_AI_CREDITS overrides it.
+	MaxAICredits int `json:"max_ai_credits,omitempty"`
 }
 
 // ProviderConfigFor returns the ProviderConfig for the given provider name, if any.

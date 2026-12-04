@@ -51,8 +51,8 @@ type ProviderConfig struct {
 	ThinkingBudget  int // 0 = disabled
 
 	// Effort pins the reasoning-effort level for providers that expose
-	// one (currently claude-code's --effort). Empty means "provider
-	// default".
+	// one (currently claude-code's --effort and copilot-cli's
+	// --reasoning-effort). Empty means "provider default".
 	Effort string
 
 	// MaxTurns caps the internal tool loop of providers that run their
@@ -60,6 +60,10 @@ type ProviderConfig struct {
 	// Callers that issue many calls per run should set it — see
 	// DefaultReviewMaxTurns.
 	MaxTurns int
+
+	// MaxAICredits caps one copilot-cli call via --max-ai-credits. Zero
+	// means no cap.
+	MaxAICredits int
 }
 
 // NewProvider creates a Provider from the given config.
@@ -131,6 +135,22 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 			MaxTurns: cfg.MaxTurns,
 		}, nil
 
+	case "copilot-cli":
+		if cfg.Effort != "" && !ValidCopilotCLIEffort(cfg.Effort) {
+			return nil, fmt.Errorf("copilot-cli: invalid effort %q (expected none, minimal, low, medium, high, xhigh or max)", cfg.Effort)
+		}
+		if cfg.MaxAICredits != 0 && cfg.MaxAICredits < CopilotCLIMinAICredits {
+			return nil, fmt.Errorf("copilot-cli: max_ai_credits %d is below the CLI minimum of %d", cfg.MaxAICredits, CopilotCLIMinAICredits)
+		}
+		if !DetectCopilotCLI() {
+			return nil, fmt.Errorf("copilot-cli: %q binary not found on PATH — install GitHub Copilot CLI (npm i -g @github/copilot) to use this provider", copilotCLIBinaryName)
+		}
+		return &CopilotCLIProvider{
+			Model:        cfg.ModelID,
+			Effort:       cfg.Effort,
+			MaxAICredits: cfg.MaxAICredits,
+		}, nil
+
 	case "opencode":
 		if !DetectOpenCode() {
 			return nil, fmt.Errorf("opencode: %q binary not found on PATH or at %s — install opencode to use this provider", openCodeBinaryName, openCodeStandardInstallPath)
@@ -140,6 +160,6 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		return &OpenCodeProvider{Model: cfg.ModelID}, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported AI provider: %q (supported: gemini, openai, github-copilot, claude-code, opencode)", cfg.ProviderName)
+		return nil, fmt.Errorf("unsupported AI provider: %q (supported: gemini, openai, github-copilot, claude-code, copilot-cli, opencode)", cfg.ProviderName)
 	}
 }

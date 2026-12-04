@@ -517,8 +517,10 @@ func runReview(debug bool, args []string) {
 	bugPriors := false
 	post := false
 	postYes := false
+	ci := false
 	var reviewModeStr string
 	var minSeverityStr string
+	var postMinSeverityStr string
 
 	// Parse flags and find the PR number
 	var prNumber string
@@ -539,6 +541,10 @@ func runReview(debug bool, args []string) {
 			post = true
 		} else if arg == "--yes" || arg == "-y" {
 			postYes = true
+		} else if arg == "--ci" {
+			ci = true
+		} else if after, ok := strings.CutPrefix(arg, "--post-min-severity="); ok {
+			postMinSeverityStr = after
 		} else if after, ok := strings.CutPrefix(arg, "--review-mode="); ok {
 			reviewModeStr = after
 		} else if after, ok := strings.CutPrefix(arg, "--min-severity="); ok {
@@ -569,6 +575,12 @@ func runReview(debug bool, args []string) {
 		os.Exit(1)
 	}
 
+	// --ci implies --post --yes; its output is plain progress lines
+	// (no TUI) for CI logs. --quiet would skip posting, so it is ignored.
+	if ci {
+		post, postYes, quiet = true, true, false
+	}
+
 	// Pre-flight: must be in a git repo with gh CLI
 	if err := runSilent("git", "rev-parse", "--git-dir"); err != nil {
 		printError(fmt.Errorf("not a git repository"))
@@ -581,9 +593,13 @@ func runReview(debug bool, args []string) {
 		os.Exit(1)
 	}
 
-	if err := runSilent("gh", "auth", "status"); err != nil {
-		printError(fmt.Errorf("gh CLI not authenticated. Run: gh auth login"))
-		os.Exit(1)
+	// Skipped under --ci: there gh authenticates from GH_TOKEN, and the
+	// gate's first gh call reports a real auth failure precisely.
+	if !ci {
+		if err := runSilent("gh", "auth", "status"); err != nil {
+			printError(fmt.Errorf("gh CLI not authenticated. Run: gh auth login"))
+			os.Exit(1)
+		}
 	}
 
 	// Load config
@@ -594,6 +610,19 @@ func runReview(debug bool, args []string) {
 	}
 	cfg.Debug = reviewDebug
 
+	// Posting threshold: flag > PRR_POST_MIN_SEVERITY > config.
+	if postMinSeverityStr == "" {
+		postMinSeverityStr = os.Getenv("PRR_POST_MIN_SEVERITY")
+	}
+	if postMinSeverityStr == "" {
+		postMinSeverityStr = cfg.PostMinSeverity
+	}
+	postMinSeverity, err := review.ParseMinSeverity(postMinSeverityStr)
+	if err != nil {
+		printError(fmt.Errorf("post-min-severity=%s: %w", postMinSeverityStr, err))
+		os.Exit(1)
+	}
+
 	// Models come from config / PRR_*_MODEL, already validated.
 	strongRef, fastRef := cfg.ModelRefs()
 
@@ -602,6 +631,12 @@ func runReview(debug bool, args []string) {
 
 	aoiClient, aoiErr := createAOIClient(cfg)
 	if aoiErr != nil {
+		// A required check must not pass on a review that silently ran
+		// without its pre-scan.
+		if ci {
+			printError(fmt.Errorf("fast model: %w", aoiErr))
+			os.Exit(1)
+		}
 		log.Printf("AOI client not available: %v", aoiErr)
 	}
 
@@ -629,6 +664,11 @@ func runReview(debug bool, args []string) {
 		BugPriors:          bugPriors,
 		ReviewMode:         reviewMode,
 		MinSeverity:        minSeverity,
+	}
+
+	if ci {
+		runReviewCI(ctx, prNumber, reviewClient, aoiClient, opts, postMinSeverity, fastRef.ModelID, strongRef.ModelID)
+		return
 	}
 
 	// Default: shared progress TUI (same as `prr audit`). Falls back
@@ -815,7 +855,7 @@ func runReview(debug bool, args []string) {
 			if !ok {
 				fmt.Fprintf(os.Stderr, "  %s post cancelled\n\n", cliDim.Render("--post:"))
 			} else {
-				n, err := review.PostStructuredReview(prNumber, result.PR.HeadRefOid, result.StructuredReview)
+				n, err := review.PostStructuredReview(prNumber, result.PR.HeadRefOid, result.StructuredReview, postMinSeverity)
 				if err != nil {
 					printError(fmt.Errorf("posting review: %w", err))
 					os.Exit(1)
@@ -826,6 +866,34 @@ func runReview(debug bool, args []string) {
 				}
 			}
 		}
+	}
+}
+
+// runReviewCI is `prr review --ci`: gate, review, post (see
+// review.RunCI). Exits non-zero on any failure so the required check
+// fails closed.
+func runReviewCI(ctx context.Context, prNumber string, reviewClient, aoiClient ai.Client, opts review.PRReviewOptions, postMinSeverity, fastModelID, strongModelID string) {
+	err := review.RunCI(ctx, review.CIRun{
+		PR:      prNumber,
+		Trusted: os.Getenv("PRR_CI_REVIEWER"),
+		GH:      review.GhCI{},
+		Review: func(ctx context.Context) (*review.PRReviewResult, error) {
+			res, err := review.RunPRReview(ctx, reviewClient, aoiClient, opts, func(phase, msg string) {
+				fmt.Fprintf(os.Stderr, "[%s] %s\n", phase, msg)
+			})
+			if res != nil {
+				printReviewUsageReport(res.Usage, fastModelID, strongModelID)
+			}
+			return res, err
+		},
+		Post: func(headSHA string, sr *state.ReviewOutput) (int, error) {
+			return review.PostStructuredReview(prNumber, headSHA, sr, postMinSeverity)
+		},
+		Out: os.Stderr,
+	})
+	if err != nil {
+		printError(fmt.Errorf("--ci: %w", err))
+		os.Exit(1)
 	}
 }
 
@@ -861,6 +929,15 @@ func printReviewUsageReport(u review.PhaseUsage, fastModelID, strongModelID stri
 			fastModelID, fast.Calls, fastCost,
 			strongModelID, strong.Calls, strongCost,
 			fastCost+strongCost)))
+
+	// Copilot CLI reports what each call was billed in AI credits; that,
+	// not the token-price estimate above, is the org's actual cost.
+	if total.AICredits > 0 {
+		fmt.Fprintf(os.Stderr, "  %s %s\n",
+			cliDim.Render("[credits]"),
+			cliInfo.Render(fmt.Sprintf("fast: %.2f AI credits | strong: %.2f AI credits | total: %.2f AI credits",
+				fast.AICredits, strong.AICredits, total.AICredits)))
+	}
 
 	// A truncated call means the turn cap cut an investigation short, so
 	// the findings from it are incomplete. Say so plainly — the whole
@@ -988,6 +1065,11 @@ func printReviewUsage() {
 	fmt.Fprintf(os.Stderr, "    --review-mode=<mode> full (default) reviews every file; aoi-only skips files without AOIs\n")
 	fmt.Fprintf(os.Stderr, "    --post               Post findings to GitHub as a batch review (event=COMMENT)\n")
 	fmt.Fprintf(os.Stderr, "    --yes, -y            Skip the confirmation prompt for --post (required in non-TTY contexts)\n")
+	fmt.Fprintf(os.Stderr, "    --post-min-severity=<lvl> Post findings below <lvl> in a collapsed list in the review\n")
+	fmt.Fprintf(os.Stderr, "                         body instead of inline comments (env PRR_POST_MIN_SEVERITY)\n")
+	fmt.Fprintf(os.Stderr, "    --ci                 Required-check mode for GitHub Actions: implies --post --yes;\n")
+	fmt.Fprintf(os.Stderr, "                         skips drafts, fails forks, reviews each PR once (label\n")
+	fmt.Fprintf(os.Stderr, "                         prr:rereview to review again), fails closed on any error\n")
 	fmt.Fprintf(os.Stderr, "    --min-severity=<lvl> Drop deep-review findings below <lvl> before recheck\n")
 	fmt.Fprintf(os.Stderr, "                         and later phases (critical|high|medium|low|nit)\n\n")
 }
@@ -1031,9 +1113,13 @@ func createAIClient(cfg *config.Config) ai.Client {
 		ThinkingBudget:  modelCfg.ThinkingBudget.Review,
 		Effort:          cfg.StrongEffort,
 		MaxTurns:        ai.ResolveMaxTurns(pc.MaxTurns, ai.DefaultReviewMaxTurns),
+		MaxAICredits:    pc.MaxAICredits,
 	})
 	if err != nil {
-		log.Fatalf("Failed to create AI provider: %v", err)
+		// Not log.Fatalf: the log goes to a file, and in CI this reason
+		// (e.g. an invalid PRR_REVIEW_EFFORT) must reach the job output.
+		printError(fmt.Errorf("failed to create AI provider: %w", err))
+		os.Exit(1)
 	}
 
 	return ai.NewAgent(provider, toolExec, ai.WithDebugLogger(log.Writer()))
@@ -1090,6 +1176,7 @@ func createAOIClient(cfg *config.Config) (ai.Client, error) {
 		ThinkingBudget:  modelCfg.ThinkingBudget.Fast,
 		Effort:          fastEffort,
 		MaxTurns:        ai.ResolveMaxTurns(pc.MaxTurns, ai.DefaultScanMaxTurns),
+		MaxAICredits:    pc.MaxAICredits,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create AOI provider: %w", err)
