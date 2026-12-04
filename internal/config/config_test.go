@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,41 +52,28 @@ func TestDefaultConfigPath(t *testing.T) {
 
 // ── Load ────────────────────────────────────────────────────────────────
 
-func TestLoad_CreatesDefaultWhenMissing(t *testing.T) {
+// First run must not write anything: the maintainer's rule is "no
+// defaults ever written without user consent". A missing file is
+// reported as ErrNoModel so callers can point the user at prr config.
+func TestLoad_MissingFileWritesNothing(t *testing.T) {
 	home := setTestHome(t)
 
 	_, err := Load()
-	if err == nil {
-		t.Fatal("expected error instructing user to edit config")
-	}
-	if !strings.Contains(err.Error(), "config file created") {
-		t.Errorf("expected 'config file created' message, got: %v", err)
+	if !errors.Is(err, ErrNoModel) {
+		t.Fatalf("Load() error = %v, want ErrNoModel", err)
 	}
 
-	// Verify the default file was actually written
-	path := filepath.Join(home, ".config", "prr", "config.json")
-	data, readErr := os.ReadFile(path)
-	if readErr != nil {
-		t.Fatalf("default config not created: %v", readErr)
-	}
-
-	var raw map[string]any
-	if err := json.Unmarshal(data, &raw); err != nil {
-		t.Fatalf("default config is not valid JSON: %v", err)
-	}
-	if raw["strong_model"] != DefaultStrongModel {
-		t.Errorf("default strong_model = %v, want %q", raw["strong_model"], DefaultStrongModel)
-	}
-	if raw["fast_model"] != DefaultFastModel {
-		t.Errorf("default fast_model = %v, want %q", raw["fast_model"], DefaultFastModel)
+	dir := filepath.Join(home, ".config", "prr")
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Errorf("Load() created %s (err=%v); first run must not write anything", dir, statErr)
 	}
 }
 
 func TestLoad_ValidConfig(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
-		"strong_model": "github-copilot/claude-sonnet-4-6",
-		"fast_model":   "gemini/gemini-2.5-flash-lite",
+		"strong_model": "github-copilot/claude-sonnet-4.6",
+		"fast_model":   "gemini/gemini-3.1-flash-lite",
 		"providers": map[string]any{
 			"github-copilot": map[string]any{"api_key": "ghp-test"},
 			"gemini":         map[string]any{"api_key": "AIza-test"},
@@ -96,36 +84,30 @@ func TestLoad_ValidConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
-	if cfg.StrongModel != "github-copilot/claude-sonnet-4-6" {
-		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "github-copilot/claude-sonnet-4-6")
+	if cfg.StrongModel != "github-copilot/claude-sonnet-4.6" {
+		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "github-copilot/claude-sonnet-4.6")
 	}
-	if cfg.FastModel != "gemini/gemini-2.5-flash-lite" {
-		t.Errorf("FastModel = %q, want %q", cfg.FastModel, "gemini/gemini-2.5-flash-lite")
+	if cfg.FastModel != "gemini/gemini-3.1-flash-lite" {
+		t.Errorf("FastModel = %q, want %q", cfg.FastModel, "gemini/gemini-3.1-flash-lite")
 	}
 	if cfg.ParallelReviews != 3 {
 		t.Errorf("ParallelReviews = %d, want 3", cfg.ParallelReviews)
 	}
 }
 
-func TestLoad_DefaultsApplied(t *testing.T) {
+// Providers without models used to be silently filled with built-in
+// defaults. Now the user must choose, so this is "no model configured".
+func TestLoad_NoModelsIsNotConfigured(t *testing.T) {
 	home := setTestHome(t)
-	// No strong_model or fast_model — should use defaults
 	writeTestConfig(t, home, map[string]any{
 		"providers": map[string]any{
-			"gemini":         map[string]any{"api_key": "test-key"},
-			"github-copilot": map[string]any{"api_key": "test-copilot-key"},
+			"gemini": map[string]any{"api_key": "test-key"},
 		},
 	})
 
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load() error: %v", err)
-	}
-	if cfg.StrongModel != DefaultStrongModel {
-		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, DefaultStrongModel)
-	}
-	if cfg.FastModel != DefaultFastModel {
-		t.Errorf("FastModel = %q, want %q", cfg.FastModel, DefaultFastModel)
+	_, err := Load()
+	if !errors.Is(err, ErrNoModel) {
+		t.Fatalf("Load() error = %v, want ErrNoModel", err)
 	}
 }
 
@@ -133,6 +115,7 @@ func TestLoad_InvalidModelRef(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
 		"strong_model": "no-slash-here",
+		"fast_model":   "gemini/gemini-3.1-flash-lite",
 		"providers": map[string]any{
 			"gemini": map[string]any{"api_key": "key"},
 		},
@@ -150,7 +133,8 @@ func TestLoad_InvalidModelRef(t *testing.T) {
 func TestLoad_MissingAPIKey(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
-		"strong_model": "gemini/gemini-2.5-flash",
+		"strong_model": "gemini/gemini-3.5-flash",
+		"fast_model":   "gemini/gemini-3.1-flash-lite",
 		"providers":    map[string]any{},
 	})
 
@@ -158,8 +142,8 @@ func TestLoad_MissingAPIKey(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for missing api_key")
 	}
-	if !strings.Contains(err.Error(), "no API key") {
-		t.Errorf("expected error about API key, got: %v", err)
+	if !strings.Contains(err.Error(), "no credentials for provider gemini") {
+		t.Errorf("expected error about gemini credentials, got: %v", err)
 	}
 }
 
@@ -181,7 +165,8 @@ func TestLoad_InvalidJSON(t *testing.T) {
 func TestLoad_ParallelReviewsPreserved(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
-		"strong_model":     "gemini/gemini-2.5-flash",
+		"strong_model":     "gemini/gemini-3.5-flash",
+		"fast_model":       "gemini/gemini-3.1-flash-lite",
 		"parallel_reviews": 5,
 		"providers": map[string]any{
 			"gemini": map[string]any{"api_key": "key"},
@@ -199,42 +184,78 @@ func TestLoad_ParallelReviewsPreserved(t *testing.T) {
 
 // ── Legacy Migration ────────────────────────────────────────────────────
 
-func TestLoad_MigratesLegacyConfig(t *testing.T) {
+// Legacy configs are migrated in memory so prr keeps working, but the
+// file on disk must stay byte-for-byte untouched until the user saves.
+func TestLoad_MigratesLegacyConfigInMemoryOnly(t *testing.T) {
 	home := setTestHome(t)
-	// Write a legacy-format config
-	writeTestConfig(t, home, map[string]any{
+	path := writeTestConfig(t, home, map[string]any{
 		"provider":  "gemini",
 		"api_key":   "AIzaSy_test",
-		"model":     "gemini-2.5-pro",
-		"aoi_model": "gemini-2.5-flash-lite",
+		"model":     "gemini-3.1-pro-preview",
+		"aoi_model": "gemini-3.1-flash-lite",
 	})
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
-	if cfg.StrongModel != "gemini/gemini-2.5-pro" {
-		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "gemini/gemini-2.5-pro")
+	if cfg.StrongModel != "gemini/gemini-3.1-pro-preview" {
+		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "gemini/gemini-3.1-pro-preview")
 	}
-	if cfg.FastModel != "gemini/gemini-2.5-flash-lite" {
-		t.Errorf("FastModel = %q, want %q", cfg.FastModel, "gemini/gemini-2.5-flash-lite")
+	if cfg.FastModel != "gemini/gemini-3.1-flash-lite" {
+		t.Errorf("FastModel = %q, want %q", cfg.FastModel, "gemini/gemini-3.1-flash-lite")
+	}
+	if cfg.APIKeyFor("gemini") != "AIzaSy_test" {
+		t.Errorf("legacy api_key not migrated into providers.gemini")
 	}
 
-	// Verify the migrated config was persisted
-	path := filepath.Join(home, ".config", "prr", "config.json")
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("Load() rewrote the legacy config without consent:\nbefore: %s\nafter:  %s", before, after)
+	}
+	if _, err := LoadRawFrom(path); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := os.ReadFile(path); string(again) != string(before) {
+		t.Errorf("LoadRawFrom() rewrote the legacy config without consent")
+	}
+}
+
+// Saving (the user's explicit consent) is what writes the migrated form
+// and drops the legacy keys.
+func TestSave_PersistsMigratedLegacyConfig(t *testing.T) {
+	home := setTestHome(t)
+	path := writeTestConfig(t, home, map[string]any{
+		"provider": "gemini",
+		"api_key":  "AIzaSy_test",
+		"model":    "gemini-3.1-pro-preview",
+	})
+
+	cfg, err := LoadRawFrom(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveTo(cfg, path); err != nil {
+		t.Fatal(err)
+	}
+
 	data, _ := os.ReadFile(path)
 	var raw map[string]any
 	json.Unmarshal(data, &raw)
-
-	// Legacy fields should be removed
-	if _, ok := raw["provider"]; ok {
-		t.Error("legacy 'provider' field should have been removed")
+	for _, legacy := range []string{"provider", "api_key", "model"} {
+		if _, ok := raw[legacy]; ok {
+			t.Errorf("legacy %q field should have been removed on save", legacy)
+		}
 	}
-	if _, ok := raw["api_key"]; ok {
-		t.Error("legacy 'api_key' field should have been removed")
-	}
-	if _, ok := raw["model"]; ok {
-		t.Error("legacy 'model' field should have been removed")
+	if raw["strong_model"] != "gemini/gemini-3.1-pro-preview" {
+		t.Errorf("strong_model = %v, want gemini/gemini-3.1-pro-preview", raw["strong_model"])
 	}
 }
 
@@ -242,7 +263,7 @@ func TestLoad_MigratesLegacyWithProvidersMap(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
 		"provider": "github-copilot",
-		"model":    "claude-sonnet-4-6",
+		"model":    "claude-sonnet-4.6",
 		"providers": map[string]any{
 			"github-copilot": map[string]any{"api_key": "ghp-test"},
 		},
@@ -252,8 +273,8 @@ func TestLoad_MigratesLegacyWithProvidersMap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
-	if cfg.StrongModel != "github-copilot/claude-sonnet-4-6" {
-		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "github-copilot/claude-sonnet-4-6")
+	if cfg.StrongModel != "github-copilot/claude-sonnet-4.6" {
+		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "github-copilot/claude-sonnet-4.6")
 	}
 }
 
@@ -262,8 +283,9 @@ func TestLoad_NoMigrationIfNewFormat(t *testing.T) {
 	// Config has both old and new fields — new fields should take precedence
 	writeTestConfig(t, home, map[string]any{
 		"strong_model": "openai/gpt-5.4",
+		"fast_model":   "openai/gpt-5.4-mini",
 		"provider":     "gemini",
-		"model":        "gemini-2.5-flash",
+		"model":        "gemini-3.5-flash",
 		"providers": map[string]any{
 			"openai": map[string]any{"api_key": "sk-test"},
 			"gemini": map[string]any{"api_key": "AIza-test"},
@@ -285,7 +307,7 @@ func TestLoad_NoMigrationIfNewFormat(t *testing.T) {
 func TestSave_RoundTrip(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
-		"strong_model": "gemini/gemini-2.5-flash",
+		"strong_model": "gemini/gemini-3.5-flash",
 		"providers": map[string]any{
 			"gemini":         map[string]any{"api_key": "old-key"},
 			"github-copilot": map[string]any{"api_key": "ghp-key"},
@@ -293,8 +315,8 @@ func TestSave_RoundTrip(t *testing.T) {
 	})
 
 	err := Save(&Config{
-		StrongModel:     "github-copilot/claude-sonnet-4-6",
-		FastModel:       "gemini/gemini-2.5-flash-lite",
+		StrongModel:     "github-copilot/claude-sonnet-4.6",
+		FastModel:       "gemini/gemini-3.1-flash-lite",
 		ParallelReviews: 5,
 		Providers: map[string]ProviderConfig{
 			"github-copilot": {APIKey: "ghp-key"},
@@ -309,11 +331,11 @@ func TestSave_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() after Save() error: %v", err)
 	}
-	if cfg.StrongModel != "github-copilot/claude-sonnet-4-6" {
-		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "github-copilot/claude-sonnet-4-6")
+	if cfg.StrongModel != "github-copilot/claude-sonnet-4.6" {
+		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "github-copilot/claude-sonnet-4.6")
 	}
-	if cfg.FastModel != "gemini/gemini-2.5-flash-lite" {
-		t.Errorf("FastModel = %q, want %q", cfg.FastModel, "gemini/gemini-2.5-flash-lite")
+	if cfg.FastModel != "gemini/gemini-3.1-flash-lite" {
+		t.Errorf("FastModel = %q, want %q", cfg.FastModel, "gemini/gemini-3.1-flash-lite")
 	}
 	if cfg.ParallelReviews != 5 {
 		t.Errorf("ParallelReviews = %d, want 5", cfg.ParallelReviews)
@@ -323,7 +345,7 @@ func TestSave_RoundTrip(t *testing.T) {
 func TestSave_PreservesUnknownFields(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
-		"strong_model": "gemini/gemini-2.5-flash",
+		"strong_model": "gemini/gemini-3.5-flash",
 		"custom_field": "should survive",
 		"providers": map[string]any{
 			"gemini": map[string]any{"api_key": "key"},
@@ -331,7 +353,7 @@ func TestSave_PreservesUnknownFields(t *testing.T) {
 	})
 
 	err := Save(&Config{
-		StrongModel: "gemini/gemini-2.5-flash",
+		StrongModel: "gemini/gemini-3.5-flash",
 		Providers: map[string]ProviderConfig{
 			"gemini": {APIKey: "key"},
 		},
@@ -356,14 +378,14 @@ func TestSave_PreservesUnknownFields(t *testing.T) {
 func TestSave_Theme(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
-		"strong_model": "gemini/gemini-2.5-flash",
+		"strong_model": "gemini/gemini-3.5-flash",
 		"providers": map[string]any{
 			"gemini": map[string]any{"api_key": "key"},
 		},
 	})
 
 	err := Save(&Config{
-		StrongModel: "gemini/gemini-2.5-flash",
+		StrongModel: "gemini/gemini-3.5-flash",
 		Theme:       "dracula",
 		Providers: map[string]ProviderConfig{
 			"gemini": {APIKey: "key"},
@@ -385,7 +407,7 @@ func TestSave_Theme(t *testing.T) {
 func TestSaveTo_PersistsProviders(t *testing.T) {
 	tmpFile := filepath.Join(t.TempDir(), "config.json")
 	initial := map[string]any{
-		"strong_model": "gemini/gemini-2.5-flash",
+		"strong_model": "gemini/gemini-3.5-flash",
 		"providers": map[string]any{
 			"gemini": map[string]any{"api_key": "AIza-test"},
 		},
@@ -394,7 +416,7 @@ func TestSaveTo_PersistsProviders(t *testing.T) {
 	os.WriteFile(tmpFile, b, 0600)
 
 	cfg := &Config{
-		StrongModel: "github-copilot/claude-sonnet-4-6",
+		StrongModel: "github-copilot/claude-sonnet-4.6",
 		Providers: map[string]ProviderConfig{
 			"github-copilot": {APIKey: "github_pat_abc123"},
 		},
@@ -414,8 +436,8 @@ func TestSaveTo_PersistsProviders(t *testing.T) {
 		t.Fatalf("Unmarshal error: %v", err)
 	}
 
-	if raw["strong_model"] != "github-copilot/claude-sonnet-4-6" {
-		t.Errorf("strong_model = %v, want %q", raw["strong_model"], "github-copilot/claude-sonnet-4-6")
+	if raw["strong_model"] != "github-copilot/claude-sonnet-4.6" {
+		t.Errorf("strong_model = %v, want %q", raw["strong_model"], "github-copilot/claude-sonnet-4.6")
 	}
 
 	providers, ok := raw["providers"].(map[string]any)
@@ -436,7 +458,7 @@ func TestSaveTo_PersistsProviders(t *testing.T) {
 func TestSaveTo_MergesProviders(t *testing.T) {
 	tmpFile := filepath.Join(t.TempDir(), "config.json")
 	initial := map[string]any{
-		"strong_model": "gemini/gemini-2.5-flash",
+		"strong_model": "gemini/gemini-3.5-flash",
 		"providers": map[string]any{
 			"gemini": map[string]any{"api_key": "AIzaSy_test"},
 		},
@@ -490,9 +512,9 @@ func TestParseModelRef_Valid(t *testing.T) {
 		provider string
 		modelID  string
 	}{
-		{"gemini/gemini-2.5-flash", "gemini", "gemini-2.5-flash"},
+		{"gemini/gemini-3.5-flash", "gemini", "gemini-3.5-flash"},
 		{"openai/gpt-5.4", "openai", "gpt-5.4"},
-		{"github-copilot/claude-sonnet-4-6", "github-copilot", "claude-sonnet-4-6"},
+		{"github-copilot/claude-sonnet-4.6", "github-copilot", "claude-sonnet-4.6"},
 	}
 	for _, tt := range tests {
 		ref, err := ParseModelRef(tt.input)
@@ -525,9 +547,9 @@ func TestParseModelRef_Invalid(t *testing.T) {
 }
 
 func TestModelRef_String(t *testing.T) {
-	ref := ModelRef{Provider: "gemini", ModelID: "gemini-2.5-flash"}
-	if got := ref.String(); got != "gemini/gemini-2.5-flash" {
-		t.Errorf("String() = %q, want %q", got, "gemini/gemini-2.5-flash")
+	ref := ModelRef{Provider: "gemini", ModelID: "gemini-3.5-flash"}
+	if got := ref.String(); got != "gemini/gemini-3.5-flash" {
+		t.Errorf("String() = %q, want %q", got, "gemini/gemini-3.5-flash")
 	}
 }
 
@@ -584,15 +606,15 @@ func TestLoadRaw_NonexistentFile(t *testing.T) {
 
 func TestLoadRaw_IncompleteConfig(t *testing.T) {
 	tmpFile := filepath.Join(t.TempDir(), "config.json")
-	data := []byte(`{"strong_model": "gemini/gemini-2.5-flash"}`)
+	data := []byte(`{"strong_model": "gemini/gemini-3.5-flash"}`)
 	os.WriteFile(tmpFile, data, 0600)
 
 	cfg, err := LoadRawFrom(tmpFile)
 	if err != nil {
 		t.Fatalf("LoadRawFrom() error: %v", err)
 	}
-	if cfg.StrongModel != "gemini/gemini-2.5-flash" {
-		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "gemini/gemini-2.5-flash")
+	if cfg.StrongModel != "gemini/gemini-3.5-flash" {
+		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "gemini/gemini-3.5-flash")
 	}
 	if cfg.Providers == nil {
 		t.Error("expected non-nil Providers map")
@@ -635,7 +657,7 @@ func TestLoad_MixedProviders(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
 		"strong_model": "openai/gpt-5.4",
-		"fast_model":   "gemini/gemini-2.5-flash-lite",
+		"fast_model":   "gemini/gemini-3.1-flash-lite",
 		"providers": map[string]any{
 			"openai": map[string]any{"api_key": "sk-test"},
 			"gemini": map[string]any{"api_key": "AIza-test"},
@@ -649,15 +671,15 @@ func TestLoad_MixedProviders(t *testing.T) {
 	if cfg.StrongModel != "openai/gpt-5.4" {
 		t.Errorf("StrongModel = %q, want %q", cfg.StrongModel, "openai/gpt-5.4")
 	}
-	if cfg.FastModel != "gemini/gemini-2.5-flash-lite" {
-		t.Errorf("FastModel = %q, want %q", cfg.FastModel, "gemini/gemini-2.5-flash-lite")
+	if cfg.FastModel != "gemini/gemini-3.1-flash-lite" {
+		t.Errorf("FastModel = %q, want %q", cfg.FastModel, "gemini/gemini-3.1-flash-lite")
 	}
 }
 
 func TestLoad_MissingProviderKey_ForFastModel(t *testing.T) {
 	home := setTestHome(t)
 	writeTestConfig(t, home, map[string]any{
-		"strong_model": "gemini/gemini-2.5-flash",
+		"strong_model": "gemini/gemini-3.5-flash",
 		"fast_model":   "openai/gpt-5.4-mini",
 		"providers": map[string]any{
 			"gemini": map[string]any{"api_key": "key"},
@@ -689,8 +711,8 @@ func TestProviderConfig_UseCLI_RoundTrip(t *testing.T) {
 	path := filepath.Join(home, ".config", "prr", "config.json")
 
 	cfg := &Config{
-		StrongModel: "claude-code/claude-opus-4-8",
-		FastModel:   "claude-code/claude-haiku-4-5",
+		StrongModel: "claude-code/claude-opus-5-5",
+		FastModel:   "claude-code/claude-haiku-5-5",
 		Providers: map[string]ProviderConfig{
 			"claude-code": {UseCLI: true},
 		},
@@ -737,9 +759,9 @@ func TestConfig_PerSlotEffort(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	raw := `{
-	  "strong_model": "claude-code/claude-opus-5",
+	  "strong_model": "claude-code/claude-opus-5-5",
 	  "strong_effort": "xhigh",
-	  "fast_model": "claude-code/claude-opus-5",
+	  "fast_model": "claude-code/claude-opus-5-5",
 	  "fast_effort": "low"
 	}`
 	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
@@ -764,7 +786,7 @@ func TestConfig_PerSlotEffort(t *testing.T) {
 func TestConfig_EffortOmittedWhenUnset(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	if err := SaveTo(&Config{StrongModel: "claude-code/claude-opus-5"}, path); err != nil {
+	if err := SaveTo(&Config{StrongModel: "claude-code/claude-opus-5-5"}, path); err != nil {
 		t.Fatalf("SaveTo: %v", err)
 	}
 	b, err := os.ReadFile(path)

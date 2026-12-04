@@ -71,11 +71,9 @@ func TestClearAllCaches_ClearsLastReview(t *testing.T) {
 // state corruption via errors.As and offer a recovery path, rather
 // than getting a generic %w-wrapped error it can't introspect.
 func TestLoad_CorruptStateReturnsTypedError(t *testing.T) {
-	// Redirect repoRootFn to a temp dir for the duration of the test.
+	// Redirect state to a temp repo for the duration of the test.
 	dir := t.TempDir()
-	prev := repoRootFn
-	repoRootFn = func() (string, error) { return dir, nil }
-	t.Cleanup(func() { repoRootFn = prev })
+	fakeRepoRoot(t, dir)
 
 	if err := os.MkdirAll(filepath.Join(dir, ".git", "pr-tui"), 0755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -101,9 +99,7 @@ func TestLoad_CorruptStateReturnsTypedError(t *testing.T) {
 
 func TestDeleteStateFile_RemovesFile(t *testing.T) {
 	dir := t.TempDir()
-	prev := repoRootFn
-	repoRootFn = func() (string, error) { return dir, nil }
-	t.Cleanup(func() { repoRootFn = prev })
+	fakeRepoRoot(t, dir)
 
 	if err := os.MkdirAll(filepath.Join(dir, ".git", "pr-tui"), 0755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -123,9 +119,7 @@ func TestDeleteStateFile_RemovesFile(t *testing.T) {
 
 func TestDeleteStateFile_NoSuchFile_IsNoOp(t *testing.T) {
 	dir := t.TempDir()
-	prev := repoRootFn
-	repoRootFn = func() (string, error) { return dir, nil }
-	t.Cleanup(func() { repoRootFn = prev })
+	fakeRepoRoot(t, dir)
 
 	if err := DeleteStateFile("does-not-exist"); err != nil {
 		t.Fatalf("delete on missing file should be no-op, got %v", err)

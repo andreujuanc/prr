@@ -4,7 +4,7 @@ Thanks for your interest in contributing to prr! Here's how to get started.
 
 ## Prerequisites
 
-- Go 1.26+
+- Go 1.27+
 - [gh](https://cli.github.com/) (GitHub CLI, authenticated)
 - [delta](https://github.com/dandavison/delta) (git-delta)
 - A configured `~/.config/prr/config.json` with API keys (for running integration tests)
@@ -38,6 +38,14 @@ internal/
 4. Build: `go build -o prr ./cmd/prr`
 5. Test manually against a real PR: `./prr <pr_number>`
 6. Submit a PR
+
+## Releases
+
+Every merge to `master` (other than docs-only changes) is released automatically as
+`v<VERSION>.<n>`: `VERSION` holds MAJOR.MINOR and each release takes the next patch number.
+To start a new minor or major line, raise `VERSION` in your PR. Builds are Linux only
+(amd64, arm64), signed, and release notes are generated from merged PRs, so commit messages
+need no special format.
 
 ## Tests
 

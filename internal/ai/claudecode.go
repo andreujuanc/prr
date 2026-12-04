@@ -197,7 +197,7 @@ func outputStyleMismatch(reported string) string {
 // or ANTHROPIC_API_KEY) — prr does not need an API key for this provider.
 type ClaudeCodeProvider struct {
 	// Model is a Claude Code model name or alias ("opus", "sonnet",
-	// "haiku", "claude-opus-4-8", etc.).
+	// "haiku", "claude-opus-5-5", etc.), passed verbatim to --model.
 	Model string
 
 	// Effort optionally pins Claude Code's --effort level for this

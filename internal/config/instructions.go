@@ -54,14 +54,16 @@ func LoadCustomInstructions() string {
 // findRepoRoot returns the git repository root directory,
 // or empty string if not in a git repo.
 func findRepoRoot() string {
-	// Walk up from current directory looking for .git
+	// Walk up from current directory looking for .git. It is a directory
+	// in a normal checkout but a file in a linked worktree (or submodule),
+	// so either counts.
 	dir, err := os.Getwd()
 	if err != nil {
 		return ""
 	}
 
 	for {
-		if info, err := os.Stat(filepath.Join(dir, ".git")); err == nil && info.IsDir() {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 			return dir
 		}
 		parent := filepath.Dir(dir)

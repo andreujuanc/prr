@@ -7,22 +7,22 @@ import (
 	"testing"
 )
 
-// fakeRepoRoot replaces the git.RepoRoot lookup for the duration of a
-// test. Returns a cleanup func; defer-call to restore.
+// fakeRepoRoot makes root look like a plain (non-worktree) checkout,
+// i.e. its git dir is root/.git, for the duration of a test.
 func fakeRepoRoot(t *testing.T, root string) {
 	t.Helper()
-	prev := repoRootFn
-	repoRootFn = func() (string, error) { return root, nil }
-	t.Cleanup(func() { repoRootFn = prev })
+	prev := gitDirFn
+	gitDirFn = func() (string, error) { return filepath.Join(root, ".git"), nil }
+	t.Cleanup(func() { gitDirFn = prev })
 }
 
 // fakeRepoRootError simulates being outside a git repo. State path
 // resolution should fall back to cwd-relative behavior.
 func fakeRepoRootError(t *testing.T) {
 	t.Helper()
-	prev := repoRootFn
-	repoRootFn = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { repoRootFn = prev })
+	prev := gitDirFn
+	gitDirFn = func() (string, error) { return "", os.ErrNotExist }
+	t.Cleanup(func() { gitDirFn = prev })
 }
 
 // chdir runs the rest of the test from a different cwd. Restores on

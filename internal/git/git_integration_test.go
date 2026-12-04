@@ -19,6 +19,7 @@ import (
 //   - origin/feature has file.go with "package main\nfunc new() {}\n"
 func setupTestRepo(t *testing.T) (cleanup func()) {
 	t.Helper()
+	hermeticGitEnv(t)
 
 	origDir, err := os.Getwd()
 	if err != nil {
@@ -58,6 +59,30 @@ func setupTestRepo(t *testing.T) (cleanup func()) {
 
 	return func() {
 		os.Chdir(origDir)
+	}
+}
+
+// hermeticGitEnv isolates git (both the test's own commands and the
+// package code under test, which inherits the process env) from the
+// developer's environment: GIT_AUTHOR_*/GIT_COMMITTER_* override the
+// repo's user.name (breaking blame assertions), global config can
+// enable commit signing or hooks, and an inherited GIT_DIR/GIT_WORK_TREE
+// (e.g. when run from a git hook) would point git at the wrong repo.
+func hermeticGitEnv(t *testing.T) {
+	t.Helper()
+	for k, v := range map[string]string{
+		"GIT_AUTHOR_NAME":     "Test",
+		"GIT_AUTHOR_EMAIL":    "test@test.com",
+		"GIT_COMMITTER_NAME":  "Test",
+		"GIT_COMMITTER_EMAIL": "test@test.com",
+		"GIT_CONFIG_GLOBAL":   os.DevNull,
+		"GIT_CONFIG_NOSYSTEM": "1",
+	} {
+		t.Setenv(k, v)
+	}
+	for _, k := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"} {
+		t.Setenv(k, "") // registers restore of the original value
+		os.Unsetenv(k)
 	}
 }
 
@@ -301,5 +326,46 @@ func TestFetchRefs_NonexistentBranch(t *testing.T) {
 	err := FetchRefs("main", "nonexistent-branch-xyz", "")
 	if err == nil {
 		t.Error("FetchRefs with nonexistent branch should return error")
+	}
+}
+
+// ── GitDir ──────────────────────────────────────────────────────────────
+
+// TestGitDir_LinkedWorktree pins why GitDir exists: in a linked
+// worktree <root>/.git is a file, so prr's state dir must be derived
+// from the real git dir, which has to be an existing directory.
+func TestGitDir_LinkedWorktree(t *testing.T) {
+	hermeticGitEnv(t)
+	mainDir := t.TempDir()
+	run(t, mainDir, "git", "init")
+	run(t, mainDir, "git", "config", "user.email", "test@test.com")
+	run(t, mainDir, "git", "config", "user.name", "Test")
+	run(t, mainDir, "git", "commit", "--allow-empty", "-m", "initial")
+
+	wtDir := filepath.Join(t.TempDir(), "wt")
+	run(t, mainDir, "git", "worktree", "add", "-b", "wt", wtDir)
+
+	if fi, err := os.Stat(filepath.Join(wtDir, ".git")); err != nil || fi.IsDir() {
+		t.Fatalf("precondition: expected %s/.git to be a file (err=%v)", wtDir, err)
+	}
+
+	for _, tc := range []struct {
+		name, dir, want string
+	}{
+		{"main checkout", mainDir, filepath.Join(mainDir, ".git")},
+		{"linked worktree", wtDir, filepath.Join(mainDir, ".git", "worktrees", "wt")},
+	} {
+		got, err := GitDir(tc.dir)
+		if err != nil {
+			t.Fatalf("%s: GitDir: %v", tc.name, err)
+		}
+		gotReal, _ := filepath.EvalSymlinks(got)
+		wantReal, _ := filepath.EvalSymlinks(tc.want)
+		if gotReal != wantReal {
+			t.Errorf("%s: GitDir = %q, want %q", tc.name, got, tc.want)
+		}
+		if fi, err := os.Stat(got); err != nil || !fi.IsDir() {
+			t.Errorf("%s: GitDir %q is not a directory (err=%v)", tc.name, got, err)
+		}
 	}
 }

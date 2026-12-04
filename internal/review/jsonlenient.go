@@ -61,28 +61,34 @@ func extractLastJSONValue(data []byte) ([]byte, error) {
 // quoting is itself source code — instead of escaping them to "\t",
 // "\n", "\r" the way the spec requires.
 //
-// Go's encoding/json strictly rejects such input with:
-//
-//	"invalid character '\t' in string literal"
-//
-// which then trips the pipeline's "abort if >20% of AOI calls failed"
-// safety threshold and aborts the whole run. That's a high cost for
-// what's just a quoting bug in the model's output.
+// Go's encoding/json strictly rejects such input with a
+// *json.SyntaxError ("invalid character '\t' in string literal" up to
+// Go 1.26, "invalid character '\t' in string" since Go 1.27 runs
+// encoding/json on the json/v2 engine), which then trips the
+// pipeline's "abort if >20% of AOI calls failed" safety threshold and
+// aborts the whole run. That's a high cost for what's just a quoting
+// bug in the model's output.
 //
 // This function preserves strict semantics for well-formed input
 // (calls json.Unmarshal directly, no allocation in the happy path)
-// and only falls back to escaping control chars when strict parse
-// reports the kind of error we know how to fix.
+// and only on a syntax error retries with raw control chars inside
+// strings escaped. We key off the error type, not its message: the
+// message text is not a stable API (it changed in Go 1.27). The
+// repair only rewrites bytes that are invalid in any JSON document,
+// so it cannot change the meaning of input that was otherwise valid.
 //
 // We do NOT silently swallow other parse errors — schema mismatches,
 // truncated JSON, missing brackets, etc. continue to surface as
-// errors so genuine bugs aren't hidden.
+// errors so genuine bugs aren't hidden: with nothing to repair the
+// original error is returned, otherwise the retry reports whatever
+// is still wrong.
 func unmarshalLLMResponse(data []byte, v any) error {
 	err := json.Unmarshal(data, v)
 	if err == nil {
 		return nil
 	}
-	if !isControlCharStringError(err) {
+	var syntaxErr *json.SyntaxError
+	if !errors.As(err, &syntaxErr) {
 		return err
 	}
 	repaired := escapeControlCharsInStrings(data)
@@ -91,38 +97,6 @@ func unmarshalLLMResponse(data []byte, v any) error {
 		return err
 	}
 	return json.Unmarshal(repaired, v)
-}
-
-// isControlCharStringError reports whether err is the specific
-// json.SyntaxError that escapeControlCharsInStrings can fix.
-//
-// json.SyntaxError doesn't expose an enum, only a message string;
-// we match the prefix the standard library uses ("invalid character
-// 'X' in string literal" or "in string escape code"). Cheap and
-// future-proof enough — the messages haven't changed since 1.0.
-func isControlCharStringError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	// Two related shapes the std lib emits for the relevant cases.
-	return strContains(msg, "in string literal") ||
-		strContains(msg, "in string escape code")
-}
-
-// strContains avoids importing strings for a single Contains; this
-// keeps jsonlenient.go free of "strings" while bytes is already in
-// scope for escapeControlCharsInStrings.
-func strContains(haystack, needle string) bool {
-	if len(needle) > len(haystack) {
-		return false
-	}
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		if haystack[i:i+len(needle)] == needle {
-			return true
-		}
-	}
-	return false
 }
 
 // previewForLog returns the first n bytes of raw rendered as a

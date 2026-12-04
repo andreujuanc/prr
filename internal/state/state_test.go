@@ -1,7 +1,6 @@
 package state
 
 import (
-	"os"
 	"reflect"
 	"testing"
 )
@@ -10,11 +9,7 @@ func TestStateSaveAndLoad(t *testing.T) {
 	// Use a dummy PR number to avoid conflicts (must be numeric to pass validation)
 	prNumber := "9999"
 
-	// Ensure cleanup
-	defer func() {
-		filePath, _ := getStateFilePath(prNumber)
-		os.Remove(filePath)
-	}()
+	fakeRepoRoot(t, t.TempDir())
 
 	state := NewState(prNumber)
 	state.GlobalChat = []Message{
@@ -75,10 +70,7 @@ func TestStateSaveAndLoad(t *testing.T) {
 // that.
 func TestStateSaveAndLoad_RecheckDismissalsSurviveRoundTrip(t *testing.T) {
 	prNumber := "9998"
-	t.Cleanup(func() {
-		p, _ := getStateFilePath(prNumber)
-		os.Remove(p)
-	})
+	fakeRepoRoot(t, t.TempDir())
 
 	s := NewState(prNumber)
 	s.SetRecheckDismissals([]DismissedRecord{
@@ -202,6 +194,7 @@ func TestLoadInvalidPRNumber(t *testing.T) {
 }
 
 func TestLoadValidStateKeys(t *testing.T) {
+	fakeRepoRoot(t, t.TempDir())
 	// These should all be valid state keys (not just PR numbers)
 	validKeys := []string{"42", "audit", "abc", "my-audit", "test_123"}
 	for _, key := range validKeys {

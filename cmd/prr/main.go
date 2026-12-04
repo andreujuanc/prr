@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -16,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/andreujuanc/prr/internal/ai"
 	"github.com/andreujuanc/prr/internal/audit"
@@ -25,15 +23,13 @@ import (
 	"github.com/andreujuanc/prr/internal/review"
 	"github.com/andreujuanc/prr/internal/state"
 	"github.com/andreujuanc/prr/internal/ui"
+	"github.com/andreujuanc/prr/internal/version"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 )
-
-// Set by GoReleaser via ldflags at build time.
-var version = "dev"
 
 // darkCatppuccin pins huh's Catppuccin palette to its dark variant.
 // huh v2 themes are a function of isDark, resolved from a
@@ -65,7 +61,7 @@ func main() {
 	seenSubcommand := false
 	for _, arg := range args {
 		// Once we see a subcommand, pass all remaining args through
-		if !seenSubcommand && (arg == "audit" || arg == "review" || arg == "config") {
+		if !seenSubcommand && (arg == "audit" || arg == "review" || arg == "config" || arg == "update") {
 			seenSubcommand = true
 			positional = append(positional, arg)
 			continue
@@ -79,7 +75,7 @@ func main() {
 		} else if arg == "--chroma" {
 			useChroma = true
 		} else if arg == "--version" || arg == "-v" {
-			fmt.Println("prr " + version)
+			fmt.Println("prr " + version.String())
 			os.Exit(0)
 		} else if arg == "--help" || arg == "-h" {
 			printUsage()
@@ -98,6 +94,10 @@ func main() {
 		}
 		if positional[0] == "review" {
 			runReview(debug, positional[1:])
+			return
+		}
+		if positional[0] == "update" {
+			runUpdate(positional[1:])
 			return
 		}
 		if positional[0] == "config" {
@@ -297,13 +297,8 @@ func runAudit(debug bool, args []string) {
 		os.Exit(1)
 	}
 
-	// Interactive model selection (or PRR_REVIEW_MODEL/PRR_AOI_MODEL
-	// env vars). Mutates cfg.StrongModel/cfg.FastModel.
-	strongRef, fastRef, err := cfg.ResolveModels()
-	if err != nil {
-		printError(err)
-		os.Exit(1)
-	}
+	// Models come from config / PRR_*_MODEL, already validated.
+	strongRef, fastRef := cfg.ModelRefs()
 
 	// Create AI clients
 	reviewClient := createAIClient(cfg)
@@ -454,7 +449,7 @@ func printAuditUsage() {
 
 	fmt.Fprintf(os.Stderr, "\n  %s %s  %s\n\n",
 		logo.Render("prr audit"),
-		dim.Render(version),
+		dim.Render(version.Current()),
 		dim.Render("— full-project code audit"))
 	fmt.Fprintf(os.Stderr, "  %s  prr audit [flags]\n\n",
 		dim.Render("Usage:"))
@@ -479,11 +474,36 @@ func printAuditUsage() {
 	fmt.Fprintf(os.Stderr, "                         and later phases (critical|high|medium|low|nit)\n")
 	fmt.Fprintf(os.Stderr, "\n")
 	fmt.Fprintf(os.Stderr, "  %s\n", dim.Render("Available categories:"))
-	fmt.Fprintf(os.Stderr, "    authentication, authorization, input-validation, data-integrity,\n")
-	fmt.Fprintf(os.Stderr, "    cryptography, error-handling, concurrency, external-io, financial,\n")
-	fmt.Fprintf(os.Stderr, "    configuration, api-design, resource-management, testing, test-coverage,\n")
-	fmt.Fprintf(os.Stderr, "    correctness, design, performance, readability, cross-cutting,\n")
-	fmt.Fprintf(os.Stderr, "    observability, web-security, malicious-code\n\n")
+	for _, line := range wrapList(ai.AllCategorySlugs(), 72) {
+		fmt.Fprintf(os.Stderr, "    %s\n", line)
+	}
+	fmt.Fprintln(os.Stderr)
+}
+
+// wrapList joins items with ", " into lines of at most width runes
+// (a single over-long item gets a line of its own).
+func wrapList(items []string, width int) []string {
+	var lines []string
+	cur := ""
+	for i, item := range items {
+		piece := item
+		if i < len(items)-1 {
+			piece += ","
+		}
+		switch {
+		case cur == "":
+			cur = piece
+		case len(cur)+1+len(piece) <= width:
+			cur += " " + piece
+		default:
+			lines = append(lines, cur)
+			cur = piece
+		}
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	return lines
 }
 
 // ── Review mode ────────────────────────────────────────────────────────
@@ -574,14 +594,8 @@ func runReview(debug bool, args []string) {
 	}
 	cfg.Debug = reviewDebug
 
-	// Interactive model selection (or PRR_REVIEW_MODEL/PRR_AOI_MODEL
-	// env vars). Mutates cfg.StrongModel/cfg.FastModel before the
-	// clients below read them.
-	strongRef, fastRef, err := cfg.ResolveModels()
-	if err != nil {
-		printError(err)
-		os.Exit(1)
-	}
+	// Models come from config / PRR_*_MODEL, already validated.
+	strongRef, fastRef := cfg.ModelRefs()
 
 	// Create AI clients
 	reviewClient := createAIClient(cfg)
@@ -819,8 +833,8 @@ func runReview(debug bool, args []string) {
 // completed review, plus an estimated cost per lane.
 //
 // Fast and strong are priced separately because they can be different
-// models — and reported separately because on the default config they are
-// the SAME model (both claude-code/claude-opus-5), which makes the fast
+// models — and reported separately because they are often the SAME model
+// (e.g. both claude-code/claude-opus-5-5), which makes the fast
 // lane's share of a run invisible in a single total. That share is the
 // thing worth seeing: discovery, classification and the AOI pre-scan all
 // bill to it.
@@ -959,7 +973,7 @@ func printReviewUsage() {
 
 	fmt.Fprintf(os.Stderr, "\n  %s %s  %s\n\n",
 		logo.Render("prr review"),
-		dim.Render(version),
+		dim.Render(version.Current()),
 		dim.Render("— headless PR review"))
 	fmt.Fprintf(os.Stderr, "  %s  prr review <number> [flags]\n\n",
 		dim.Render("Usage:"))
@@ -1028,20 +1042,9 @@ func createAIClient(cfg *config.Config) ai.Client {
 // createAOIClient creates a lightweight AI client for the security AOI pre-scan.
 // It uses the fast model with no tools — only diff analysis.
 func createAOIClient(cfg *config.Config) (ai.Client, error) {
+	// PRR_AOI_MODEL is already folded into cfg.FastModel by
+	// config.ApplyEnvOverrides (see loadConfigAndLogger).
 	fastModel := cfg.FastModel
-	if envModel := os.Getenv("PRR_AOI_MODEL"); envModel != "" {
-		// Legacy env var support: bare model ID → try to keep the configured fast model's provider
-		if !strings.Contains(envModel, "/") {
-			ref, err := config.ParseModelRef(cfg.FastModel)
-			if err == nil {
-				fastModel = ref.Provider + "/" + envModel
-			} else {
-				fastModel = "gemini/" + envModel
-			}
-		} else {
-			fastModel = envModel
-		}
-	}
 
 	ref, err := config.ParseModelRef(fastModel)
 	if err != nil {
@@ -1490,9 +1493,16 @@ func renderDeepFindings(findings []state.DeepFinding) {
 	}
 }
 
-// loadConfigAndLogger loads the config, sets debug mode, and initializes the logger.
+// loadConfigAndLogger loads the config (file + PRR_*_MODEL overrides),
+// sets debug mode, and initializes the logger. An unusable config is an
+// error in a non-interactive run; in a terminal the user is offered the
+// model selector first (see resolveRunConfig).
 func loadConfigAndLogger(debug bool) (*config.Config, error) {
-	cfg, err := config.Load()
+	path, err := config.DefaultConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := resolveRunConfig(path, isInteractive(), os.Stdin, os.Stderr, runModelSetup)
 	if err != nil {
 		return nil, err
 	}
@@ -1538,13 +1548,17 @@ func printUsage() {
 
 	fmt.Fprintf(os.Stderr, "\n  %s %s  %s\n\n",
 		logo.Render("prr"),
-		dim.Render(version),
+		dim.Render(version.Current()),
 		dim.Render("— review PRs in your terminal"))
 	fmt.Fprintf(os.Stderr, "  %s  prr [pr_number]\n",
 		dim.Render("Usage:"))
 	fmt.Fprintf(os.Stderr, "  %s  prr review <number> [flags]\n",
 		dim.Render("      "))
-	fmt.Fprintf(os.Stderr, "  %s  prr audit [flags]\n\n",
+	fmt.Fprintf(os.Stderr, "  %s  prr audit [flags]\n",
+		dim.Render("      "))
+	fmt.Fprintf(os.Stderr, "  %s  prr config\n",
+		dim.Render("      "))
+	fmt.Fprintf(os.Stderr, "  %s  prr update [--check] [--force]\n\n",
 		dim.Render("      "))
 	fmt.Fprintf(os.Stderr, "  %s  prr 42            Review PR #42 (interactive TUI)\n",
 		dim.Render(""))
@@ -1553,6 +1567,10 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "  %s  prr review 42     Headless PR review (prints to terminal)\n",
 		dim.Render(""))
 	fmt.Fprintf(os.Stderr, "  %s  prr audit         Full-project code audit\n",
+		dim.Render(""))
+	fmt.Fprintf(os.Stderr, "  %s  prr config        Choose models and set up provider credentials\n",
+		dim.Render(""))
+	fmt.Fprintf(os.Stderr, "  %s  prr update        Install the latest release (verified)\n",
 		dim.Render(""))
 	fmt.Fprintf(os.Stderr, "  %s  prr --chroma      Use experimental chroma renderer (no delta needed)\n\n",
 		dim.Render(""))
@@ -1595,354 +1613,4 @@ func initLogger() error {
 	// tea.LogToFile sets log output globally, so it must stay open for the process lifetime.
 	_, err = tea.LogToFile(logFile, "debug")
 	return err
-}
-
-// ── prr config ─────────────────────────────────────────────────────────
-
-func runConfig() {
-	logo := lipgloss.NewStyle().Foreground(lipgloss.Color("#89B4FA")).Bold(true)
-	dim := lipgloss.NewStyle().Foreground(lipgloss.Color("#7F849C"))
-	info := lipgloss.NewStyle().Foreground(lipgloss.Color("#CDD6F4"))
-	success := lipgloss.NewStyle().Foreground(lipgloss.Color("#A6E3A1"))
-
-	fmt.Fprintf(os.Stderr, "\n  %s %s\n\n",
-		logo.Render("prr config"),
-		dim.Render("— configure providers and models"))
-
-	// Load existing config (or create default)
-	cfg, err := config.LoadRaw()
-	if err != nil {
-		printError(err)
-		os.Exit(1)
-	}
-
-	// Show current state
-	fmt.Fprintf(os.Stderr, "  %s %s\n", info.Render("Strong model:"), logo.Render(cfg.StrongModel))
-	fmt.Fprintf(os.Stderr, "  %s %s\n", info.Render("Fast model:  "), logo.Render(cfg.FastModel))
-	fmt.Fprintf(os.Stderr, "  %s\n", dim.Render("Configured providers:"))
-	if len(cfg.Providers) == 0 {
-		fmt.Fprintf(os.Stderr, "    %s\n", dim.Render("(none)"))
-	} else {
-		for name, pc := range cfg.Providers {
-			masked := maskKey(pc.APIKey)
-			fmt.Fprintf(os.Stderr, "    %s %s\n", info.Render(name), dim.Render(masked))
-		}
-	}
-	fmt.Fprintf(os.Stderr, "\n")
-
-	// Ask what to do
-	var action string
-	actionForm := huh.NewForm(
-		huh.NewGroup(
-			huh.NewSelect[string]().
-				Title("What would you like to do?").
-				Options(
-					huh.NewOption("Change strong model (deep review)", "strong"),
-					huh.NewOption("Change fast model (discovery/AOI)", "fast"),
-					huh.NewOption("Add or update a provider API key", "add"),
-				).
-				Value(&action),
-		),
-	).WithTheme(darkCatppuccin)
-
-	if err := actionForm.Run(); err != nil {
-		return
-	}
-
-	var ok bool
-	switch action {
-	case "strong":
-		ok = runConfigModel(cfg, "strong")
-	case "fast":
-		ok = runConfigModel(cfg, "fast")
-	case "add":
-		ok = runConfigAdd(cfg)
-	}
-
-	if !ok {
-		return
-	}
-
-	// Save
-	if err := config.Save(cfg); err != nil {
-		printError(err)
-		os.Exit(1)
-	}
-
-	fmt.Fprintf(os.Stderr, "\n  %s\n\n", success.Render("✓ Config saved"))
-}
-
-func runConfigAdd(cfg *config.Config) bool {
-	providers := config.KnownProviders()
-	opts := make([]huh.Option[string], 0, len(providers))
-	for _, p := range providers {
-		// Hide keyless providers whose detector reports them as
-		// unavailable (e.g. claude-code without the CLI on PATH).
-		if config.IsKeylessProvider(p) {
-			detect, ok := config.KeylessProviderAvailable[p]
-			if !ok || detect == nil || !detect() {
-				continue
-			}
-			opts = append(opts, huh.NewOption(p+" (detected, no key needed)", p))
-			continue
-		}
-		opts = append(opts, huh.NewOption(p, p))
-	}
-
-	var selected string
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewSelect[string]().
-				Title("Which provider?").
-				Options(opts...).
-				Value(&selected),
-		),
-	).WithTheme(darkCatppuccin)
-
-	if err := form.Run(); err != nil {
-		return false
-	}
-
-	return runConfigAddForProvider(cfg, selected)
-}
-
-func runConfigAddForProvider(cfg *config.Config, provider string) bool {
-	// GitHub Copilot uses OAuth device flow instead of API key input
-	if provider == "github-copilot" {
-		return runCopilotOAuth(cfg)
-	}
-
-	// Claude Code authenticates via its own CLI (subscription / OAuth /
-	// ANTHROPIC_API_KEY). We just confirm the binary is available; no
-	// key needs to be stored in prr's config. We do write a small
-	// marker entry so the user's selection is visible in config.json
-	// (otherwise the wizard appears to save nothing for this provider).
-	if provider == "claude-code" {
-		detect, ok := config.KeylessProviderAvailable[provider]
-		if !ok || detect == nil || !detect() {
-			printError(fmt.Errorf("claude CLI not found on PATH — install Claude Code first (https://docs.claude.com/claude-code)"))
-			return false
-		}
-		if cfg.Providers == nil {
-			cfg.Providers = make(map[string]config.ProviderConfig)
-		}
-		cfg.Providers["claude-code"] = config.ProviderConfig{UseCLI: true}
-		fmt.Fprintf(os.Stderr, "  ✓ claude detected — using its own auth (subscription / OAuth / ANTHROPIC_API_KEY)\n")
-		return true
-	}
-
-	var apiKey string
-	hint := ""
-	switch provider {
-	case "gemini":
-		hint = "Get your key at https://aistudio.google.com/apikey"
-	case "openai":
-		hint = "Get your key at https://platform.openai.com/api-keys"
-	}
-
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewInput().
-				Title("API Key for " + provider).
-				Description(hint).
-				Value(&apiKey).
-				EchoMode(huh.EchoModePassword),
-		),
-	).WithTheme(darkCatppuccin)
-
-	if err := form.Run(); err != nil || apiKey == "" {
-		return false
-	}
-
-	// Validate the key by making a small API request
-	fmt.Fprintf(os.Stderr, "  Validating API key...")
-	if err := validateAPIKey(provider, apiKey); err != nil {
-		fmt.Fprintf(os.Stderr, " ✗\n")
-		printError(fmt.Errorf("API key validation failed: %w", err))
-		return false
-	}
-	fmt.Fprintf(os.Stderr, " ✓\n")
-
-	if cfg.Providers == nil {
-		cfg.Providers = make(map[string]config.ProviderConfig)
-	}
-	cfg.Providers[provider] = config.ProviderConfig{
-		APIKey: apiKey,
-	}
-	return true
-}
-
-func runCopilotOAuth(cfg *config.Config) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	fmt.Fprintf(os.Stderr, "\n  Starting GitHub Copilot login...\n")
-
-	auth, err := ai.CopilotRequestDeviceCode(ctx)
-	if err != nil {
-		printError(fmt.Errorf("failed to start Copilot login: %w", err))
-		return false
-	}
-
-	fmt.Fprintf(os.Stderr, "\n  1. Open:  %s\n", auth.VerificationURI)
-	fmt.Fprintf(os.Stderr, "  2. Enter: %s\n\n", auth.UserCode)
-	fmt.Fprintf(os.Stderr, "  Waiting for authorization...")
-
-	token, err := ai.CopilotPollForToken(ctx, auth.DeviceCode, auth.Interval)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, " ✗\n")
-		printError(fmt.Errorf("Copilot login failed: %w", err))
-		return false
-	}
-
-	fmt.Fprintf(os.Stderr, " ✓\n")
-
-	// Validate the token
-	fmt.Fprintf(os.Stderr, "  Validating token...")
-	if err := ai.CopilotValidateToken(ctx, token); err != nil {
-		fmt.Fprintf(os.Stderr, " ✗\n")
-		printError(fmt.Errorf("token validation failed: %w", err))
-		return false
-	}
-	fmt.Fprintf(os.Stderr, " ✓\n")
-
-	if cfg.Providers == nil {
-		cfg.Providers = make(map[string]config.ProviderConfig)
-	}
-	cfg.Providers["github-copilot"] = config.ProviderConfig{
-		APIKey: token,
-	}
-	return true
-}
-
-func runConfigModel(cfg *config.Config, slot string) bool {
-	providers := cfg.ConfiguredProviders()
-	var models []config.KnownModel
-	var title string
-	switch slot {
-	case "strong":
-		models = config.ReviewModels(providers...)
-		title = "Select strong model (deep review, re-review, synthesis)"
-	case "fast":
-		models = config.AOIModels(providers...)
-		title = "Select fast model (discovery, AOI pre-scan)"
-	}
-
-	if len(models) == 0 {
-		fmt.Fprintf(os.Stderr, "  No models available\n")
-		return false
-	}
-
-	// Group by provider for display
-	opts := make([]huh.Option[string], len(models))
-	for i, m := range models {
-		ref := m.Provider + "/" + m.ID
-		label := fmt.Sprintf("%-16s %-24s %s  %s",
-			"["+m.Provider+"]", m.Label, m.SpeedIcon(), m.PriceTag())
-		opts[i] = huh.NewOption(label, ref)
-	}
-
-	// Determine current selection for default
-	var currentRef string
-	switch slot {
-	case "strong":
-		currentRef = cfg.StrongModel
-	case "fast":
-		currentRef = cfg.FastModel
-	}
-
-	var selected string
-	selected = currentRef
-
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewSelect[string]().
-				Title(title).
-				Options(opts...).
-				Value(&selected),
-		),
-	).WithTheme(darkCatppuccin)
-
-	if err := form.Run(); err != nil {
-		return false
-	}
-
-	// Check the provider is usable. Keyless providers (claude-code)
-	// are usable as long as their CLI is detected; no API key required.
-	ref, err := config.ParseModelRef(selected)
-	if err != nil {
-		printError(err)
-		return false
-	}
-	if cfg.APIKeyFor(ref.Provider) == "" && !config.IsKeylessProvider(ref.Provider) {
-		fmt.Fprintf(os.Stderr, "  Provider %q needs an API key first.\n", ref.Provider)
-		if !runConfigAddForProvider(cfg, ref.Provider) {
-			return false
-		}
-	}
-
-	switch slot {
-	case "strong":
-		cfg.StrongModel = selected
-	case "fast":
-		cfg.FastModel = selected
-	}
-	return true
-}
-
-func maskKey(key string) string {
-	if len(key) <= 8 {
-		return "***"
-	}
-	return key[:4] + "..." + key[len(key)-4:]
-}
-
-// validateAPIKey makes a lightweight API call to verify the key is valid.
-// Uses the "list models" endpoint which requires auth but no inference.
-func validateAPIKey(provider, apiKey string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	var url string
-	var authHeader string
-	var authValue string
-
-	switch provider {
-	case "gemini":
-		url = "https://generativelanguage.googleapis.com/v1beta/models"
-		authHeader = "x-goog-api-key"
-		authValue = apiKey
-	case "openai":
-		url = "https://api.openai.com/v1/models"
-		authHeader = "Authorization"
-		authValue = "Bearer " + apiKey
-	case "github-copilot":
-		// Copilot validation is handled in runCopilotOAuth, not here.
-		return nil
-	default:
-		return fmt.Errorf("unknown provider %q", provider)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set(authHeader, authValue)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-
-	// Surface only the status code in the user-visible error. Raw
-	// provider response bodies sometimes echo back the rejected API
-	// key, account metadata, or internal IDs — none of which we want
-	// printed to stderr. The body is drained into a debug log only.
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return fmt.Errorf("HTTP %d (response body suppressed; check provider dashboard for details)", resp.StatusCode)
 }

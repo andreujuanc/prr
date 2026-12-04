@@ -158,3 +158,25 @@ func TestLoadCustomInstructions_SubdirectoryFindsRoot(t *testing.T) {
 		t.Errorf("got %q, want %q", got, "found from subdir")
 	}
 }
+
+// In a linked worktree (`git worktree add`) .git is a file, not a
+// directory. The worktree root must still be recognised, otherwise repo
+// instructions are silently ignored when prr runs inside a worktree.
+func TestLoadCustomInstructions_WorktreeGitFile(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: /elsewhere/.git/worktrees/wt\n"), 0644)
+	os.MkdirAll(filepath.Join(root, ".prr"), 0755)
+	os.WriteFile(filepath.Join(root, ".prr/instructions.md"), []byte("found in worktree"), 0644)
+
+	subdir := filepath.Join(root, "src")
+	os.MkdirAll(subdir, 0755)
+
+	origDir, _ := os.Getwd()
+	os.Chdir(subdir)
+	defer os.Chdir(origDir)
+
+	got := LoadCustomInstructions()
+	if got != "found in worktree" {
+		t.Errorf("got %q, want %q", got, "found in worktree")
+	}
+}
