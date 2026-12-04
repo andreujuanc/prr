@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.15.0](https://github.com/andreujuanc/prr/compare/v1.14.0...v1.15.0) (2026-12-04)
+
+
+### Features
+
+* **config:** add per-model-slot reasoning effort controls ([#44](https://github.com/andreujuanc/prr/issues/44))
+* **review:** report per-phase token usage and cap Claude Code tool loops ([#44](https://github.com/andreujuanc/prr/issues/44))
+* **review:** reduce recheck cost with severity-aware dismiss batching ([#44](https://github.com/andreujuanc/prr/issues/44))
+
+
+### Bug Fixes
+
+* **review:** preserve partial turn-limited results without retrying or caching them ([#44](https://github.com/andreujuanc/prr/issues/44))
+* **review:** report cache reads separately from input and cache-write tokens ([#44](https://github.com/andreujuanc/prr/issues/44))
+
 ## [1.14.0](https://github.com/andreujuanc/prr/compare/v1.13.0...v1.14.0) (2026-08-26)
 
 
