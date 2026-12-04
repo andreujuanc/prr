@@ -103,7 +103,7 @@ Run `prr config` once to choose your models:
 prr config
 ```
 
-It walks you through picking the **strong** model (deep review, recheck, synthesis) and the **fast** model (discovery and the AOI, areas of interest, pre-scan), and the reasoning effort for Claude Code models. If a chosen provider needs credentials it asks for them: an API key for Gemini or OpenAI (checked against the provider before it is accepted), or the GitHub device sign-in for Copilot. It then shows what it will write and saves `~/.config/prr/config.json` only when you pick **Save**. Run it again at any time: your current choices are preselected, and with a working setup you can also just add or replace a provider credential.
+It walks you through picking the **strong** model (deep review, recheck, synthesis) and the **fast** model (discovery and the AOI, areas of interest, pre-scan), and the reasoning effort for Claude Code and Copilot CLI models. If a chosen provider needs credentials it asks for them: an API key for Gemini or OpenAI (checked against the provider before it is accepted), or the GitHub device sign-in for Copilot. It then shows what it will write and saves `~/.config/prr/config.json` only when you pick **Save**. Run it again at any time: your current choices are preselected, and with a working setup you can also just add or replace a provider credential.
 
 prr never writes a config on its own. If no model is configured, or the config is invalid (a model that is unknown or no longer offered, an unknown provider, missing credentials, a provider CLI that isn't installed), `prr`, `prr review` and `prr audit` say what is wrong and tell you to run `prr config`. In a terminal they offer to open the selector right away, where you can save the choice or use it for this run only. Without a terminal (CI) they exit with an error instead; set `PRR_REVIEW_MODEL` and `PRR_AOI_MODEL` there (see [Headless review](#headless-review)). A config in the old single-provider format still loads; it is converted in memory and rewritten in the new format only when you save from `prr config`.
 
@@ -122,26 +122,29 @@ A saved config looks like this:
 | `strong_model` | none, required | Deep review, recheck, synthesis (`provider/model-id`) |
 | `fast_model` | none, required | Discovery, AOI pre-scan (`provider/model-id`) |
 | `strong_effort`, `fast_effort` | see [below](#reasoning-effort-per-model-slot) | Reasoning effort per slot |
+| `post_min_severity` | post everything | Posting threshold for `prr review --post` / `--ci`, see [Headless review](#headless-review) |
 | `parallel_reviews` | `3` | Concurrent review calls (TUI and `prr review`) |
-| `providers.<name>.api_key` | | API key (not needed for `claude-code`, `opencode`) |
+| `providers.<name>.api_key` | | API key (not needed for `claude-code`, `copilot-cli`, `opencode`) |
 | `providers.<name>.base_url` | | Endpoint override (model IDs outside the list below are then accepted) |
 | `providers.<name>.max_turns` | per phase | Tool-loop cap, see [below](#capping-the-tool-loop) |
+| `providers.copilot-cli.max_ai_credits` | no cap | AI-credit cap per Copilot CLI call (min 30), see [below](#github-copilot-cli-no-api-key) |
 | `theme` | | UI theme, set from the TUI (`T`) |
 | `pipes` | | See [Pipe Targets](#pipe-targets) |
 
-Picking a model with `m` in the TUI also saves it here. `PRR_REVIEW_MODEL` and `PRR_AOI_MODEL` (each a bare model ID or a `provider/model-id` ref) override the strong and fast slot for one run and are never saved; with both set to `claude-code` (or `opencode`) models, prr needs no config file at all. `PRR_AOI_API_KEY` can supply the fast slot's API key.
+Picking a model with `m` in the TUI also saves it here. `PRR_REVIEW_MODEL` and `PRR_AOI_MODEL` (each a bare model ID or a `provider/model-id` ref) override the strong and fast slot for one run and are never saved; with both set to `claude-code`, `copilot-cli` (or `opencode`) models, prr needs no config file at all. `PRR_REVIEW_EFFORT` and `PRR_AOI_EFFORT` do the same for `strong_effort` and `fast_effort`, `PRR_COPILOT_MAX_AI_CREDITS` for `providers.copilot-cli.max_ai_credits`, and `PRR_POST_MIN_SEVERITY` for `post_min_severity`. `PRR_AOI_API_KEY` can supply the fast slot's API key.
 
 ### Providers
 
 | Provider | Auth | Models |
 |----------|------|--------|
 | `claude-code` | the `claude` CLI, signed in | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` (fast slot only) |
+| `copilot-cli` | the `copilot` CLI: `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` | `gpt-6.2-sol`, `gpt-6.1-sol`, `claude-sonnet-5`, and any other model ID your Copilot plan or org offers |
 | `gemini` | `api_key` | `gemini-3.1-pro-preview`, `gemini-3.5-flash`, `gemini-3.1-flash-lite` |
 | `openai` | `api_key` | `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.5-instant`, `gpt-5.4`, `gpt-5.3-codex`; `gpt-5.4-mini` and `gpt-5.4-nano` (fast slot only) |
 | `github-copilot` | `prr config` (GitHub device sign-in) | `claude-opus-4.6`, `claude-sonnet-4.6`, `gemini-3.1-pro-preview`, `gpt-5.4`, `gpt-5-mini`, `gpt-4.1`, `grok-code-fast-1` |
 | `opencode` | the `opencode` CLI (`opencode providers`) | opencode's free models, and Copilot models through opencode's sign-in |
 
-`prr config` lists every model whose provider is usable or can be set up there (providers that still need credentials are marked); `claude-code` and `opencode` models appear only when their CLI is installed. The TUI picker (`m`) lists only providers that already have credentials.
+`prr config` lists every model whose provider is usable or can be set up there (providers that still need credentials are marked); `claude-code`, `copilot-cli` and `opencode` models appear only when their CLI is installed. The TUI picker (`m`) lists only providers that already have credentials.
 
 ### Claude Code (no API key)
 
@@ -151,7 +154,7 @@ The provider runs `claude -p` per request with a curated read-only toolset (`Rea
 
 #### Reasoning effort per model slot
 
-`--effort` is set per slot, because the two lanes want different depths from the same model:
+Effort (`--effort` for `claude-code`, `--reasoning-effort` for `copilot-cli`) is set per slot, because the two lanes want different depths from the same model:
 
 ```json
 {
@@ -162,7 +165,7 @@ The provider runs `claude -p` per request with a curated read-only toolset (`Rea
 }
 ```
 
-Values: `low`, `medium`, `high`, `xhigh`, `max`; `prr config` asks for them when a slot uses `claude-code`. Both optional — unset leaves the strong slot on prr's per-model default (`medium` for Opus, `low` for Sonnet, the CLI's own default otherwise) and the fast slot on `low`, which a 4-rep AOI benchmark found tied with `medium` on coverage while being cheaper and ~25% quicker. `PRR_CLAUDE_EFFORT` overrides both.
+Values: `low`, `medium`, `high`, `xhigh`, `max` (`copilot-cli` also takes `none` and `minimal`); `prr config` asks for them when a slot uses `claude-code` or `copilot-cli`. `PRR_REVIEW_EFFORT` / `PRR_AOI_EFFORT` set them for one run without a config file. Both optional — unset leaves the strong slot on prr's per-model default (`medium` for Opus, `low` for Sonnet, the CLI's own default otherwise) and the fast slot on `low`, which a 4-rep AOI benchmark found tied with `medium` on coverage while being cheaper and ~25% quicker. `PRR_CLAUDE_EFFORT` overrides both for `claude-code`.
 
 Effort is the most direct token lever after call count: on Opus 5, low→xhigh moved cost $0.47→$1.05 and wall-clock 282s→564s while must-find recall stayed saturated — only severity accuracy improved (46%→83%).
 
@@ -179,6 +182,12 @@ Claude Code runs its own agentic loop per request, and prr issues tens of reques
 ```
 
 Use `-1` for no cap (the CLI's own behaviour). If a run reports calls that stopped at the cap, those findings came from a cut-short investigation — raise the value. `prr review` prints a per-phase breakdown of calls and tokens (and writes it to the JSON report's `usage` key) so you can see where a review's budget went, split into the fast lane (discovery, classification, pre-scan) and the strong lane (deep review, recheck, synthesis).
+
+### GitHub Copilot CLI (no API key)
+
+The `copilot-cli` provider runs the [GitHub Copilot CLI](https://docs.github.com/copilot/how-tos/copilot-cli) (`npm i -g @github/copilot`, binary `copilot`) once per request, like `claude-code` runs `claude`. It needs no key in `config.json`: the CLI authenticates itself from `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` (or `copilot login`). In GitHub Actions the job token with `permissions: copilot-requests: write` bills the organization; see [Automatic reviews on every PR](#automatic-reviews-on-every-pr-github-org-ruleset).
+
+Refs are `copilot-cli/<model-id>`; any model ID your Copilot plan or org policy offers is accepted, the listed ones are only suggestions. Each call runs `copilot` non-interactively in the repository with the prompt on stdin, JSON output, and a read-only toolset (`view`, `grep`, `glob`, and `bash` limited to read-only `git` subcommands; file writes denied, GitHub tokens removed from the shell's environment), without the built-in MCP servers, custom instructions or auto-update. Effort is `--reasoning-effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; which ones a model supports is up to the model), set per slot as below. `providers.copilot-cli.max_ai_credits` (or `PRR_COPILOT_MAX_AI_CREDITS`) caps each call with `--max-ai-credits` (minimum 30). prr records the tokens and the AI credits each call reports and prints them after a review.
 
 ## Usage
 
@@ -224,10 +233,95 @@ prr review 42 --output=review.json --bug-priors --quiet
 | `--min-severity=<lvl>` | Drop deep-review findings below `<lvl>` (`critical`, `high`, `medium`, `low`, `nit`) before recheck |
 | `--post` | Post the findings to the PR as one GitHub review (a comment, not an approval or rejection) |
 | `--yes`, `-y` | Don't ask before `--post` (required without a TTY) |
+| `--post-min-severity=<lvl>` | Post findings below `<lvl>` as a collapsed list in the review body instead of inline comments (env `PRR_POST_MIN_SEVERITY`, config `post_min_severity`; default: all inline) |
+| `--ci` | Required-check mode for GitHub Actions: implies `--post --yes`, plain log output, reviews each PR once, fails closed. See [Automatic reviews on every PR](#automatic-reviews-on-every-pr-github-org-ruleset) |
 | `--quiet`, `-q` | Suppress terminal output (use with `--output`) |
 | `--debug` | Print LLM tool calls, prompts, and responses to stderr (`PRR_DEBUG_VERBOSE=1` for full prompts) |
 
 The JSON output has these top-level keys: `pr_number`, `pr_title`, `files_reviewed`, `usage` (calls and tokens per phase), `review` (the synthesised result — verdict, summary, findings, missing tests, questions for author, and a per-file `coverage` block), and `deep_findings` (raw AOI-derived findings). The full schema lives in [`internal/state/models.go`](internal/state/models.go).
+
+To review every PR of an organization automatically, as a required check, see [Automatic reviews on every PR](#automatic-reviews-on-every-pr-github-org-ruleset).
+
+### Automatic reviews on every PR (GitHub org ruleset)
+
+`prr review --ci` is built to run as a **required check** on the pull requests of every repository in an organization, from one central workflow, using GitHub Copilot billed to the organization through the job's own token. No per-repo files, no secrets, no personal tokens.
+
+**How it works**
+
+1. Put the workflow below in one repository of the org (e.g. `your-org/prr-review`, file `.github/workflows/prr.yml`). If that repository is private or internal, allow it to be used by the others: its *Settings → Actions → General → Access → Accessible from repositories in the organization*.
+2. In the org's *Settings → Rules → Rulesets*, create a branch ruleset targeting the default branch of the repositories to review. Target them by a [custom property](https://docs.github.com/organizations/managing-organization-settings/managing-custom-properties-for-repositories-in-your-organization) (e.g. `prr=true`) so opting a repo in or out is one property change.
+3. Enable **Require workflows to pass before merging** and add the central workflow. GitHub now runs it on every PR of every targeted repo, and the PR cannot merge until it passes.
+4. Also enable **Require a pull request before merging → Require conversation resolution before merging** in the same ruleset: each inline prr comment (findings at or above `--post-min-severity`) then has to be resolved before merge, while the findings listed in the review body below the threshold don't block.
+5. Start with the ruleset's enforcement set to **Evaluate** (reports, doesn't block), check a few runs and their AI-credit usage, then switch to **Active**. Put org admins (or a team) on the ruleset's **bypass list** for fork PRs and emergencies.
+
+Ruleset workflows ignore the `types`, `paths` and `branches` filters of `on: pull_request`: they always run on `opened`, `synchronize` and `reopened`. Don't use `concurrency` with `cancel-in-progress`: a cancelled run is a failed required check. prr already avoids duplicate work (below).
+
+**Prerequisites**
+
+- GitHub Enterprise Cloud organization (required workflows in rulesets and org-billed Copilot for Actions).
+- Copilot policy **Allow use of Copilot CLI billed to the organization** enabled for the org.
+- The models you pick enabled in the org's Copilot **model policies** (prr accepts any model ID your org offers under `copilot-cli/`).
+- A `prr:rereview` label in each repo if you want to use it (`gh label create prr:rereview`).
+
+**The central workflow**
+
+```yaml
+name: prr review
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write   # post the review, remove the prr:rereview label
+  copilot-requests: write # Copilot CLI billed to the org via the job token
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Install prr
+        env:
+          PRR_VERSION: vX.Y.Z # pin a release that has --ci
+        run: |
+          curl -fsSL https://andreujuanc.github.io/prr/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install GitHub Copilot CLI
+        run: npm install -g @github/copilot@1.0.121
+
+      - name: Review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRR_REVIEW_MODEL: copilot-cli/gpt-6.2-sol
+          PRR_AOI_MODEL: copilot-cli/gpt-6.2-sol
+          PRR_REVIEW_EFFORT: medium
+          PRR_AOI_EFFORT: low
+          PRR_POST_MIN_SEVERITY: medium
+          # PRR_COPILOT_MAX_AI_CREDITS: "60" # optional per-call cap (min 30)
+        run: prr review ${{ github.event.pull_request.number }} --ci
+```
+
+The checkout must be the PR head commit (`ref: …head.sha`): the default checkout is a merge commit, and `--ci` refuses to review a checkout that isn't the PR head.
+
+**Behaviour**
+
+- **Once per PR.** Every review prr posts ends with a hidden marker, `<!-- prr-review head=<sha> -->`. If the PR already has a review with that marker from the CI identity, later pushes pass the check without a new review (`already reviewed`). Only markers in reviews by `github-actions[bot]` count (override with `PRR_CI_REVIEWER`): a marker pasted by anyone else is ignored, so it can't be used to skip the review.
+- **Reviewing again.** Add the `prr:rereview` label; the next push (or a re-run of the job) reviews the current head and removes the label. The label alone doesn't start a run: `labeled` events don't trigger ruleset workflows.
+- **Drafts** are skipped (`skipped: draft PR`, check passes). Caveat: after *Ready for review* that green check stays until the next push, so a PR can be marked ready and merged without a prr review; keep code-owner/human review required.
+- **Fork PRs fail** the check: the Actions token of a fork PR can neither use Copilot nor post reviews. An admin on the bypass list can merge them.
+- **Fail closed.** Any failure — gh/API error, a model call or the synthesis failing, posting failing — fails the check, and nothing partial is posted. Re-run the job to retry.
+- **Head moved.** If a new commit is pushed while a review runs, nothing is posted and the run passes (`head moved; newer run will review`): the run for the new commit reviews it.
+- A clean PR still gets a short "No findings" review, so the marker exists.
+- Reviews are posted as `github-actions[bot]`, as a comment (never an approval or a change request).
+
+**Cost**
+
+Each prr model call is one Copilot CLI session, billed in AI credits; the job log ends with the run's credits per lane (`[credits]`). The CLI adds its own system prompt and tool definitions to every call (~20k tokens); after the first call of a run most of that is served from the prompt cache (~10% of the input price), and prr keeps it small and identical across calls (read-only tools only, no MCP servers, no repo instructions). The main levers: review once per PR (the default), skip drafts, a cheaper fast model or a lower `PRR_AOI_EFFORT` for the pre-scan, `PRR_REVIEW_EFFORT` for deep review, and `PRR_COPILOT_MAX_AI_CREDITS` as a per-call safety cap (the CLI minimum is 30; a call that hits it fails the check).
 
 ### Project audit
 

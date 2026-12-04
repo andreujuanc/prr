@@ -53,6 +53,7 @@ func (u PhaseUsage) Total() ai.TokenUsage {
 		t.OutputTokens += p.Usage.OutputTokens
 		t.CacheHits += p.Usage.CacheHits
 		t.ReportedCostUSD += p.Usage.ReportedCostUSD
+		t.AICredits += p.Usage.AICredits
 		t.Calls += p.Usage.Calls
 		t.TruncatedCalls += p.Usage.TruncatedCalls
 	}
@@ -79,6 +80,7 @@ func sumUsage(us ...ai.TokenUsage) ai.TokenUsage {
 		t.OutputTokens += u.OutputTokens
 		t.CacheHits += u.CacheHits
 		t.ReportedCostUSD += u.ReportedCostUSD
+		t.AICredits += u.AICredits
 		t.Calls += u.Calls
 		t.TruncatedCalls += u.TruncatedCalls
 	}
@@ -150,6 +152,9 @@ func usageMap(u ai.TokenUsage) map[string]any {
 	}
 	if u.ReportedCostUSD > 0 {
 		m["reported_cost_usd"] = u.ReportedCostUSD
+	}
+	if u.AICredits > 0 {
+		m["ai_credits"] = u.AICredits
 	}
 	if u.TruncatedCalls > 0 {
 		m["truncated_calls"] = u.TruncatedCalls

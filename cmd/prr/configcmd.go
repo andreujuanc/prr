@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +33,22 @@ var errSetupCancelled = errors.New("setup cancelled — nothing was saved")
 // claudeCodeEffortLevels are the --effort values offered for claude-code
 // slots (see ai.ValidClaudeCodeEffort).
 var claudeCodeEffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
+
+// copilotCLIEffortLevels are the --reasoning-effort values offered for
+// copilot-cli slots (see ai.ValidCopilotCLIEffort).
+var copilotCLIEffortLevels = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+// effortLevels returns the effort values the provider of a model ref
+// accepts, or nil when it has no effort setting.
+func effortLevels(ref string) []string {
+	switch {
+	case strings.HasPrefix(ref, "claude-code/"):
+		return claudeCodeEffortLevels
+	case strings.HasPrefix(ref, "copilot-cli/"):
+		return copilotCLIEffortLevels
+	}
+	return nil
+}
 
 // modelSetupFunc runs the interactive selector on cfg and returns the
 // config to use. allowRunOnly adds a "use for this run only" choice next
@@ -231,7 +248,7 @@ func providerCredentialSummary(pc config.ProviderConfig) string {
 }
 
 // runModelSetup is the model selector: strong slot, fast slot, effort
-// for claude-code slots, credentials for providers that need them, then
+// for claude-code / copilot-cli slots, credentials for providers that need them, then
 // a summary and an explicit save / run-only / cancel choice. Current
 // values are preselected. It edits a copy; base is never modified.
 func runModelSetup(base *config.Config, path string, allowRunOnly bool) (*config.Config, error) {
@@ -250,10 +267,11 @@ func runModelSetup(base *config.Config, path string, allowRunOnly bool) (*config
 
 	strong := preselect(cfg, strongOpts, cfg.StrongModel, "strong_model")
 	fast := preselect(cfg, fastOpts, cfg.FastModel, "fast_model")
-	strongEffort := validEffortOr(cfg.StrongEffort)
-	fastEffort := validEffortOr(cfg.FastEffort)
+	strongEffort := cfg.StrongEffort
+	fastEffort := cfg.FastEffort
 
 	isClaudeCode := func(ref string) bool { return strings.HasPrefix(ref, "claude-code/") }
+	isCopilotCLI := func(ref string) bool { return strings.HasPrefix(ref, "copilot-cli/") }
 	form := huh.NewForm(
 		huh.NewGroup(
 			huh.NewSelect[string]().
@@ -266,9 +284,16 @@ func runModelSetup(base *config.Config, path string, allowRunOnly bool) (*config
 			huh.NewSelect[string]().
 				Title("Strong model effort").
 				Description("Claude Code --effort for deep review").
-				Options(effortOptions("default (medium for Opus, low for Sonnet, CLI default otherwise)")...).
+				Options(effortOptions("default (medium for Opus, low for Sonnet, CLI default otherwise)", claudeCodeEffortLevels)...).
 				Value(&strongEffort),
 		).WithHideFunc(func() bool { return !isClaudeCode(strong) }),
+		huh.NewGroup(
+			huh.NewSelect[string]().
+				Title("Strong model effort").
+				Description("Copilot CLI --reasoning-effort for deep review").
+				Options(effortOptions("default (model default)", copilotCLIEffortLevels)...).
+				Value(&strongEffort),
+		).WithHideFunc(func() bool { return !isCopilotCLI(strong) }),
 		huh.NewGroup(
 			huh.NewSelect[string]().
 				Title("Fast model").
@@ -280,20 +305,28 @@ func runModelSetup(base *config.Config, path string, allowRunOnly bool) (*config
 			huh.NewSelect[string]().
 				Title("Fast model effort").
 				Description("Claude Code --effort for the AOI pre-scan").
-				Options(effortOptions("default ("+config.DefaultFastEffort+")")...).
+				Options(effortOptions("default ("+config.DefaultFastEffort+")", claudeCodeEffortLevels)...).
 				Value(&fastEffort),
 		).WithHideFunc(func() bool { return !isClaudeCode(fast) }),
+		huh.NewGroup(
+			huh.NewSelect[string]().
+				Title("Fast model effort").
+				Description("Copilot CLI --reasoning-effort for the AOI pre-scan").
+				Options(effortOptions("default ("+config.DefaultFastEffort+")", copilotCLIEffortLevels)...).
+				Value(&fastEffort),
+		).WithHideFunc(func() bool { return !isCopilotCLI(fast) }),
 	).WithTheme(darkCatppuccin)
 	if err := form.Run(); err != nil {
 		return nil, errSetupCancelled
 	}
 
-	// Effort only applies to claude-code; don't carry a stale value over
-	// to a provider that ignores it.
-	if !isClaudeCode(strong) {
+	// Effort only applies to providers that have one, and the levels
+	// differ; don't carry a stale value over to a provider that ignores
+	// or rejects it.
+	if !slices.Contains(effortLevels(strong), strongEffort) {
 		strongEffort = ""
 	}
-	if !isClaudeCode(fast) {
+	if !slices.Contains(effortLevels(fast), fastEffort) {
 		fastEffort = ""
 	}
 	cfg.StrongModel, cfg.StrongEffort = strong, strongEffort
@@ -370,18 +403,9 @@ func preselect(cfg *config.Config, opts []huh.Option[string], current, field str
 	return opts[0].Value
 }
 
-func validEffortOr(effort string) string {
-	for _, e := range claudeCodeEffortLevels {
-		if e == effort {
-			return effort
-		}
-	}
-	return ""
-}
-
-func effortOptions(defaultLabel string) []huh.Option[string] {
+func effortOptions(defaultLabel string, levels []string) []huh.Option[string] {
 	opts := []huh.Option[string]{huh.NewOption(defaultLabel, "")}
-	for _, e := range claudeCodeEffortLevels {
+	for _, e := range levels {
 		opts = append(opts, huh.NewOption(e, e))
 	}
 	return opts
@@ -519,6 +543,24 @@ func runConfigAddForProvider(cfg *config.Config, provider string) bool {
 		}
 		cfg.Providers["claude-code"] = config.ProviderConfig{UseCLI: true}
 		fmt.Fprintf(os.Stderr, "  ✓ claude detected — using its own auth (subscription / OAuth / ANTHROPIC_API_KEY)\n")
+		return true
+	}
+
+	// Copilot CLI reads a GitHub token from its environment
+	// (COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN) or its own login.
+	if provider == "copilot-cli" {
+		detect, ok := config.KeylessProviderAvailable[provider]
+		if !ok || detect == nil || !detect() {
+			printError(fmt.Errorf("copilot CLI not found on PATH — install it first: npm i -g @github/copilot"))
+			return false
+		}
+		if cfg.Providers == nil {
+			cfg.Providers = make(map[string]config.ProviderConfig)
+		}
+		pc := cfg.Providers["copilot-cli"]
+		pc.UseCLI = true
+		cfg.Providers["copilot-cli"] = pc
+		fmt.Fprintf(os.Stderr, "  ✓ copilot detected — using its own auth (COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN, or `copilot login`)\n")
 		return true
 	}
 

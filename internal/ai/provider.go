@@ -143,6 +143,12 @@ type TokenUsage struct {
 	CacheHits       int     // tokens served from cache (if supported)
 	ReportedCostUSD float64 // provider-reported cost for this request; 0 if unreported
 
+	// AICredits is the GitHub Copilot AI credits the provider reported for
+	// this request (copilot-cli); 0 if unreported. Kept apart from
+	// ReportedCostUSD because credits are what the org is billed in and
+	// prr does not know their dollar rate.
+	AICredits float64
+
 	// Calls is the number of API calls this usage covers. Providers
 	// reporting a single request leave it 0 — UsageTracker.Add counts
 	// the calls, so an accumulated TokenUsage (Agent.Usage, or a

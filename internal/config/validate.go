@@ -73,10 +73,11 @@ func (c *Config) slotProblem(field, ref string, fast bool) string {
 
 // acceptsUnlistedModels reports whether a provider may serve models that
 // are not in the known-models table: opencode routes to arbitrary
-// sub-providers, and a base_url override points at an endpoint whose
+// sub-providers, copilot-cli serves whatever the org's Copilot model
+// policies enable, and a base_url override points at an endpoint whose
 // catalogue prr cannot know.
 func (c *Config) acceptsUnlistedModels(provider string) bool {
-	return provider == "opencode" || c.ProviderConfigFor(provider).BaseURL != ""
+	return provider == "opencode" || provider == "copilot-cli" || c.ProviderConfigFor(provider).BaseURL != ""
 }
 
 // ModelRefs returns the parsed strong and fast model refs. Call it only

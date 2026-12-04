@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -191,4 +192,18 @@ func captureStderr(t *testing.T, fn func()) string {
 	var buf bytes.Buffer
 	buf.ReadFrom(r)
 	return buf.String()
+}
+
+// The selector offers (and keeps) only effort levels the slot's provider
+// accepts: copilot-cli takes none/minimal, claude-code would reject them.
+func TestEffortLevels(t *testing.T) {
+	if got := effortLevels("copilot-cli/gpt-6.2-sol"); !slices.Contains(got, "none") || !slices.Contains(got, "max") {
+		t.Errorf("copilot-cli levels = %v", got)
+	}
+	if got := effortLevels("claude-code/claude-opus-5-5"); slices.Contains(got, "none") || !slices.Contains(got, "low") {
+		t.Errorf("claude-code levels = %v", got)
+	}
+	if got := effortLevels("gemini/gemini-3.5-flash"); got != nil {
+		t.Errorf("gemini has no effort setting, got %v", got)
+	}
 }

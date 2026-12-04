@@ -14,28 +14,55 @@ import (
 // paragraph, severity counts, missing tests, and questions for the
 // author — the narrative context that doesn't anchor to a line.
 //
+// minSeverity ("" = post everything) is the posting threshold: placeable
+// findings below it are listed in a collapsed block in the body instead
+// of becoming inline comments, so they stay visible without opening a
+// conversation thread (which "require conversation resolution" would
+// make blocking). Severity counts still cover every finding.
+//
+// The body always ends with ReviewMarker(commitSHA), which is how
+// `prr review --ci` recognises a PR it has already reviewed. A review
+// with zero findings is still posted, with a short "no findings" body.
+//
 // Mirrors the TUI's batch-submit path (publishBatchReview) so headless
 // and interactive runs produce equivalent reviews on GitHub.
-func PostStructuredReview(prNumber, commitSHA string, sr *state.ReviewOutput) (posted int, err error) {
+func PostStructuredReview(prNumber, commitSHA string, sr *state.ReviewOutput, minSeverity string) (posted int, err error) {
 	if sr == nil {
 		return 0, fmt.Errorf("nil ReviewOutput")
 	}
-	comments := make([]git.ReviewFindingComment, 0, len(sr.Findings))
-	for _, f := range sr.Findings {
-		if f.File != "" && f.Line > 0 {
-			comments = append(comments, git.ReviewFindingComment{
-				Path: f.File,
-				Line: f.Line,
-				Body: formatFindingMarkdown(f),
-				Side: "RIGHT",
-			})
-		}
+	inline, lower := splitByPostSeverity(sr.Findings, minSeverity)
+	comments := make([]git.ReviewFindingComment, 0, len(inline))
+	for _, f := range inline {
+		comments = append(comments, git.ReviewFindingComment{
+			Path: f.File,
+			Line: f.Line,
+			Body: formatFindingMarkdown(f),
+			Side: "RIGHT",
+		})
 	}
-	body := formatBatchBody(sr)
+	body := formatBatchBody(sr, lower, minSeverity) + "\n\n" + ReviewMarker(commitSHA)
 	if err := git.SubmitReviewWithFindings(prNumber, commitSHA, body, comments); err != nil {
 		return 0, err
 	}
 	return len(comments), nil
+}
+
+// splitByPostSeverity splits the findings that can be anchored to a
+// diff line into those posted inline (at or above min) and those only
+// listed in the body (below min). An empty min posts everything inline.
+// Findings without a file and line are in neither list, as before.
+func splitByPostSeverity(findings []state.ReviewFinding, min string) (inline, lower []state.ReviewFinding) {
+	for _, f := range findings {
+		if f.File == "" || f.Line <= 0 {
+			continue
+		}
+		if min == "" || severityRank(f.Severity) <= severityRank(min) {
+			inline = append(inline, f)
+		} else {
+			lower = append(lower, f)
+		}
+	}
+	return inline, lower
 }
 
 func formatFindingMarkdown(f state.ReviewFinding) string {
@@ -49,7 +76,7 @@ func formatFindingMarkdown(f state.ReviewFinding) string {
 	return b.String()
 }
 
-func formatBatchBody(sr *state.ReviewOutput) string {
+func formatBatchBody(sr *state.ReviewOutput, lower []state.ReviewFinding, minSeverity string) string {
 	counts := severityCounts(sr.Findings)
 	files := uniqueFindingFiles(sr.Findings)
 	var b strings.Builder
@@ -58,7 +85,22 @@ func formatBatchBody(sr *state.ReviewOutput) string {
 		b.WriteString(sr.Summary)
 		b.WriteString("\n\n")
 	}
-	fmt.Fprintf(&b, "**%d findings** across %d files: %s\n", len(sr.Findings), len(files), counts)
+	if len(sr.Findings) == 0 {
+		b.WriteString("**No findings.**\n")
+	} else {
+		fmt.Fprintf(&b, "**%d findings** across %d files: %s\n", len(sr.Findings), len(files), counts)
+	}
+	if len(lower) > 0 {
+		fmt.Fprintf(&b, "\n<details><summary>%d lower-severity finding(s) (%s)</summary>\n\n", len(lower), strings.Join(severitiesBelow(minSeverity), "/"))
+		for _, f := range lower {
+			fmt.Fprintf(&b, "- `%s:%d` **%s** %s", f.File, f.Line, f.Severity, f.Title)
+			if d := firstTextLine(f.Detail); d != "" {
+				fmt.Fprintf(&b, " — %s", d)
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString("\n</details>\n")
+	}
 	if len(sr.MissingTests) > 0 {
 		b.WriteString("\n### Missing tests\n")
 		for _, t := range sr.MissingTests {
@@ -103,4 +145,25 @@ func uniqueFindingFiles(findings []state.ReviewFinding) []string {
 		}
 	}
 	return files
+}
+
+// firstTextLine returns the first non-empty line of s, trimmed.
+func firstTextLine(s string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			return l
+		}
+	}
+	return ""
+}
+
+// severitiesBelow returns the severity levels ranked below min, e.g.
+// ["low", "nit"] for "medium".
+func severitiesBelow(min string) []string {
+	for i, lvl := range minSeverityLevels {
+		if lvl == min {
+			return minSeverityLevels[i+1:]
+		}
+	}
+	return nil
 }

@@ -91,6 +91,17 @@ var knownModels = []KnownModel{
 	{ID: "claude-haiku-5-5", Label: "Claude Haiku 5.5 (Claude Code)", Provider: "claude-code", Thinking: true, AOI: true,
 		InputPricePer1M: 0.10, OutputPricePer1M: 0.50, Speed: "fast"},
 
+	// ── GitHub Copilot CLI (local CLI; auth from COPILOT_GITHUB_TOKEN /
+	// GH_TOKEN / GITHUB_TOKEN) ──────────────────────────────────────────
+	// IDs are passed verbatim to `copilot --model`. Unlisted IDs are
+	// accepted too (see Config.acceptsUnlistedModels): which models an
+	// org can use depends on its Copilot model policies. Pricing is 0:
+	// the CLI reports the AI credits each call cost, and those — not a
+	// per-token estimate — are what the org is billed.
+	{ID: "gpt-6.2-sol", Label: "GPT-6.2 Sol (Copilot CLI)", Provider: "copilot-cli", Thinking: true, Review: true, AOI: true, Speed: "medium"},
+	{ID: "gpt-6.1-sol", Label: "GPT-6.1 Sol (Copilot CLI)", Provider: "copilot-cli", Thinking: true, Review: true, AOI: true, Speed: "medium"},
+	{ID: "claude-sonnet-5", Label: "Claude Sonnet 5 (Copilot CLI)", Provider: "copilot-cli", Thinking: true, Review: true, AOI: true, Speed: "medium"},
+
 	// ── OpenCode (local CLI; auth managed by `opencode providers`) ─────
 	// Model IDs include a sub-provider slash (e.g. "github-copilot/
 	// claude-opus-4.6") because opencode's --model flag wants the full
@@ -233,15 +244,16 @@ func providerSet(providers []string) map[string]bool {
 // validation) recognise it; whether it is actually usable on the current
 // machine is decided by ai.DetectClaudeCode at runtime.
 func KnownProviders() []string {
-	return []string{"gemini", "openai", "github-copilot", "claude-code", "opencode"}
+	return []string{"gemini", "openai", "github-copilot", "claude-code", "copilot-cli", "opencode"}
 }
 
 // IsKeylessProvider reports whether a provider is usable without an API key
 // in the prr config. claude-code authenticates via the Claude Code CLI's
-// own keychain/subscription/OAuth; opencode manages its own credentials via
-// `opencode providers`. prr does not need a key for either.
+// own keychain/subscription/OAuth; copilot-cli reads a GitHub token from
+// its environment; opencode manages its own credentials via
+// `opencode providers`. prr does not need a key for any of them.
 func IsKeylessProvider(provider string) bool {
-	return provider == "claude-code" || provider == "opencode"
+	return provider == "claude-code" || provider == "copilot-cli" || provider == "opencode"
 }
 
 // PriceTag returns a short human-readable price string like "$0.15/1M in".
