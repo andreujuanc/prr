@@ -5,6 +5,9 @@ type PRFile struct {
 	Path      string `json:"path"`
 	Additions int    `json:"additions"`
 	Deletions int    `json:"deletions"`
+	// PreviousPath is the file's path on the base branch when the PR
+	// renamed it; empty otherwise.
+	PreviousPath string `json:"previousPath,omitempty"`
 }
 
 // PRAuthor represents the author of a pull request.

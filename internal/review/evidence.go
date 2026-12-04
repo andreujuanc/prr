@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -175,7 +176,42 @@ func verifyEvidence(repoRoot string, f state.DeepFinding) evidenceVerdict {
 	if strings.Contains(haystack, needle) {
 		return evidenceOK
 	}
+	// The model may have copied the snippet from a numbered diff
+	// (" 42: +code", see git.NumberDiffLines) gutter and all. Tried
+	// only after the snippet as written, so stripping can't turn a
+	// match into a mismatch (code shaped like a gutter, e.g. YAML "1:  a").
+	if stripped, ok := stripDiffGutter(f.EvidenceSnippet); ok {
+		if n := normalizeWhitespace(stripped); n != "" && strings.Contains(haystack, n) {
+			return evidenceOK
+		}
+	}
 	return evidenceMismatch
+}
+
+// diffGutter matches the start of a line of a git.NumberDiffLines
+// diff: the new-side line number, ": ", and the one-char diff marker
+// ("+" added, " " context). Also "42:" alone, an empty context line
+// with its trailing space trimmed.
+var diffGutter = regexp.MustCompile(`^\s*\d+:(?: [+ ]|$)`)
+
+// stripDiffGutter removes the diff gutter from every line of snippet.
+// ok is false (snippet unusable as stripped) unless every non-empty
+// line carries one: a snippet only partly shaped like that is code.
+func stripDiffGutter(snippet string) (string, bool) {
+	lines := strings.Split(snippet, "\n")
+	seen := false
+	for i, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		loc := diffGutter.FindStringIndex(l)
+		if loc == nil {
+			return "", false
+		}
+		lines[i] = l[loc[1]:]
+		seen = true
+	}
+	return strings.Join(lines, "\n"), seen
 }
 
 // normalizeWhitespace collapses any run of whitespace (tabs, spaces,

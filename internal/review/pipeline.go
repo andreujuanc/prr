@@ -86,6 +86,12 @@ type PRReviewResult struct {
 	// FilesReviewed is the number of files reviewed.
 	FilesReviewed int
 
+	// Diffs maps every PR file, reviewed or skipped (generated, large,
+	// binary), to its diff as GitHub shows it (git.GetAnchorDiff; the
+	// whole diff, also for an incremental review): the lines an inline
+	// comment can anchor on. Pass to PostStructuredReview.
+	Diffs map[string]string
+
 	// Since is the commit an incremental review started from; empty
 	// for a full review.
 	Since string
@@ -190,6 +196,9 @@ func RunPRReview(
 
 	hashes := make(map[string]string, len(pr.Files))
 	rawDiffs := make(map[string]string, len(pr.Files))
+	// Every PR file, before the AI filter: findings can still cite a
+	// skipped file (e.g. from a reviewed caller).
+	anchorDiffs := make(map[string]string, len(pr.Files))
 	prFiles := make(map[string]bool, len(pr.Files))
 	for _, f := range pr.Files {
 		prFiles[f.Path] = true
@@ -199,6 +208,11 @@ func RunPRReview(
 			continue
 		}
 		hashes[f.Path] = git.HashDiff(rawDiff)
+		if d, err := git.GetAnchorDiff(base, head, f, rawDiff); err != nil {
+			log.Printf("Warning: no anchor diff for %s, its findings go in the review body: %v", f.Path, err)
+		} else {
+			anchorDiffs[f.Path] = d
+		}
 
 		if skip, reason := git.ShouldSkipForAI(f.Path, rawDiff); skip {
 			log.Printf("Skipping %s from AI review: %s", f.Path, reason)
@@ -299,6 +313,7 @@ func RunPRReview(
 	return &PRReviewResult{
 		PR:               pr,
 		FilesReviewed:    len(rawDiffs),
+		Diffs:            anchorDiffs,
 		Since:            opts.Since,
 		Review:           coreResult.Review,
 		StructuredReview: coreResult.StructuredReview,

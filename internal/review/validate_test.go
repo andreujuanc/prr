@@ -72,6 +72,27 @@ func TestValidateAndNormalize_SnapsLineToNearestHunk(t *testing.T) {
 	}
 }
 
+// A line cited just past a hunk snaps to the hunk's last line, not
+// back to its first: a hunk opens with unrelated context lines, so the
+// comment would land far from the code the finding is about.
+func TestSnapLineToHunk_NearestEdge(t *testing.T) {
+	hunks := []HunkRange{{Start: 30, End: 50}, {Start: 80, End: 100}}
+	tests := []struct {
+		line, want int
+	}{
+		{42, 42},  // inside: unchanged
+		{52, 49},  // just past the first hunk: its last line
+		{75, 80},  // just before the second: its first line
+		{120, 99}, // past the last hunk: its last line
+		{1, 30},   // before the first hunk
+	}
+	for _, tc := range tests {
+		if got := snapLineToHunk(tc.line, hunks); got != tc.want {
+			t.Errorf("snapLineToHunk(%d) = %d, want %d", tc.line, got, tc.want)
+		}
+	}
+}
+
 func TestValidateAndNormalize_KeepsLineInsideHunk(t *testing.T) {
 	hunks := map[string][]HunkRange{
 		"foo.go": {{Start: 30, End: 50}},

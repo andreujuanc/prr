@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/andreujuanc/prr/internal/ai"
+	"github.com/andreujuanc/prr/internal/git"
 	"github.com/andreujuanc/prr/internal/security"
 	"github.com/andreujuanc/prr/internal/state"
 )
@@ -185,6 +186,13 @@ func BuildGroupedPrompt(mode Mode, projectContext, customInstructions, bugPriors
 // most file diffs are well under this, and the hint covers the rest.
 const maxDiffLinesPerFile = 800
 
+// numberedDiffNote follows every diff rendered with git.NumberDiffLines.
+// Left to count from the "@@" headers, models cite lines a few off,
+// and the inline comment lands on the wrong (often blank) line.
+const numberedDiffNote = "Each hunk line above is prefixed with its line number in the new (head) version of the file, like ` 42: +code`; removed (`-`) lines have no number. " +
+	"Cite these numbers in `lines` / `line`: copy them, do not count from the `@@` headers. " +
+	"The number prefix and the `+`/`-`/space diff marker are not part of the code: leave them out of `evidence_snippet`.\n"
+
 // renderCodeContext returns the code-context section for an individual
 // review call. PR mode renders the diff for the AOI's file; audit
 // mode renders the AOI's source slice. Returns empty string when no
@@ -204,11 +212,11 @@ func renderCodeContext(mode Mode, call ReviewCall) string {
 		var sb strings.Builder
 		sb.WriteString("## Changes in This File\n\n")
 		sb.WriteString("```diff\n")
-		sb.WriteString(capDiffLines(diff, maxDiffLinesPerFile, aoi.File))
+		sb.WriteString(capDiffLines(git.NumberDiffLines(diff), maxDiffLinesPerFile, aoi.File))
 		if !strings.HasSuffix(sb.String(), "\n") {
 			sb.WriteString("\n")
 		}
-		sb.WriteString("```\n")
+		sb.WriteString("```\n\n" + numberedDiffNote)
 		return sb.String()
 	case ModeAudit:
 		if len(call.AOISources) == 0 || call.AOISources[0] == "" {
@@ -244,13 +252,13 @@ func renderPRDiffsSection(call ReviewCall) string {
 		}
 		sb.WriteString(fmt.Sprintf("### %s\n\n", f))
 		sb.WriteString("```diff\n")
-		sb.WriteString(capDiffLines(diff, maxDiffLinesPerFile, f))
+		sb.WriteString(capDiffLines(git.NumberDiffLines(diff), maxDiffLinesPerFile, f))
 		if !strings.HasSuffix(sb.String(), "\n") {
 			sb.WriteString("\n")
 		}
 		sb.WriteString("```\n\n")
 	}
-	return strings.TrimRight(sb.String(), "\n") + "\n"
+	return strings.TrimRight(sb.String(), "\n") + "\n\n" + numberedDiffNote
 }
 
 // capDiffLines truncates a diff to a max line count, appending a hint

@@ -79,6 +79,31 @@ func GetRawDiffWithContext(base, head, file string, contextLines int) (string, e
 	return stdout.String(), nil
 }
 
+// GetAnchorDiff returns f's diff as GitHub shows it on the PR: the
+// lines an inline review comment can go on. rawDiff is f's GetRawDiff
+// output, returned as is unless f was renamed: GetRawDiff has no old
+// path to pair a renamed file with, so every line looks added, while
+// GitHub only has the edited hunks (none for a pure rename) and rejects
+// comments elsewhere. A renamed file is diffed again over both paths
+// with rename detection; an error when git does not pair them.
+func GetAnchorDiff(base, head string, f PRFile, rawDiff string) (string, error) {
+	if f.PreviousPath == "" || f.PreviousPath == f.Path {
+		return rawDiff, nil
+	}
+	diffRange := fmt.Sprintf("origin/%s...origin/%s", base, head)
+	cmd := exec.Command("git", "diff", "-M", "-U3", diffRange, "--", f.PreviousPath, f.Path)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git diff failed: %v\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "\nrename from ") {
+		return "", fmt.Errorf("git does not pair %s -> %s as a rename", f.PreviousPath, f.Path)
+	}
+	return stdout.String(), nil
+}
+
 // GetStyledDiff runs a git diff and pipes it to delta to get ANSI-styled output.
 func GetStyledDiff(base, head, file string, theme DiffTheme) (string, error) {
 	return GetStyledDiffWithContext(base, head, file, 3, theme)

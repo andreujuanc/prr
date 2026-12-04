@@ -14,6 +14,7 @@ import (
 
 	"github.com/andreujuanc/prr/internal/ai"
 	"github.com/andreujuanc/prr/internal/config"
+	"github.com/andreujuanc/prr/internal/git"
 	"github.com/andreujuanc/prr/internal/state"
 )
 
@@ -396,7 +397,7 @@ func BuildBatchMessages(batch Batch) []ai.Message {
 			"Review these %d file(s): %s\n\n%s",
 			len(batch.Files),
 			strings.Join(batch.Files, ", "),
-			CapDiff(batch.Diffs, batch.Files),
+			CapDiff(git.NumberDiffLines(batch.Diffs), batch.Files)+"\n\n"+numberedDiffNote,
 		)},
 	}
 }

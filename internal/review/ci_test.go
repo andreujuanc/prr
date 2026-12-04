@@ -162,7 +162,7 @@ func (h *ciHarness) run() error {
 			h.reviewed, h.reviewSince = true, since
 			return h.result, h.reviewEr
 		},
-		Post: func(head string, _ *state.ReviewOutput, scope ReviewScope) (int, error) {
+		Post: func(head string, _ *PRReviewResult, scope ReviewScope) (int, error) {
 			h.posted, h.postScope = head, scope
 			return 0, h.postErr
 		},
@@ -309,7 +309,7 @@ func TestRunCI_TrustedOverride(t *testing.T) {
 	err := RunCI(context.Background(), CIRun{
 		PR: "7", Trusted: "my-app[bot]", GH: gh, Out: &h.out,
 		Review: func(context.Context, string) (*PRReviewResult, error) { h.reviewed = true; return h.result, nil },
-		Post:   func(string, *state.ReviewOutput, ReviewScope) (int, error) { return 0, nil },
+		Post:   func(string, *PRReviewResult, ReviewScope) (int, error) { return 0, nil },
 	})
 	if err != nil || h.reviewed {
 		t.Errorf("marker from the configured reviewer should skip: err=%v reviewed=%v", err, h.reviewed)

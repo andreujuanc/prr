@@ -8,7 +8,6 @@ import (
 	"regexp"
 
 	"github.com/andreujuanc/prr/internal/git"
-	"github.com/andreujuanc/prr/internal/state"
 )
 
 // `prr review --ci`: the required-check mode run by a central workflow
@@ -143,8 +142,8 @@ type CIRun struct {
 	// Review runs the review pipeline; since is PRReviewOptions.Since
 	// ("" = full review).
 	Review func(ctx context.Context, since string) (*PRReviewResult, error)
-	// Post posts the review for headSHA (PostStructuredReview).
-	Post func(headSHA string, sr *state.ReviewOutput, scope ReviewScope) (int, error)
+	// Post posts res's review for headSHA (PostStructuredReview).
+	Post func(headSHA string, res *PRReviewResult, scope ReviewScope) (int, error)
 	Out  io.Writer // progress / outcome lines
 }
 
@@ -215,7 +214,7 @@ func RunCI(ctx context.Context, r CIRun) error {
 	if gate.Since != "" {
 		scope = ReviewScope{Since: gate.Since, Files: res.FilesReviewed}
 	}
-	n, err := r.Post(gate.HeadSHA, res.StructuredReview, scope)
+	n, err := r.Post(gate.HeadSHA, res, scope)
 	if err != nil {
 		return fmt.Errorf("posting review: %w", err)
 	}

@@ -57,6 +57,7 @@ type RefsFetchedMsg struct {
 type DiffHashedMsg struct {
 	State        *state.State
 	RawDiffs     map[string]string         // filePath -> raw diff content
+	AnchorDiffs  map[string]string         // every PR file -> its diff as GitHub shows it (git.GetAnchorDiff)
 	SkippedFiles map[string]git.SkipReason // filePath -> reason skipped from AI
 	Err          error
 }
@@ -313,6 +314,9 @@ type Model struct {
 	selectedFile string            // currently selected file path (meaningful only when viewMode == viewModeFile)
 	viewMode     viewMode          // what the diff pane is currently showing
 	rawDiffs     map[string]string // filePath -> raw diff (for AI context)
+	// anchorDiffs maps every PR file, skipped from AI review or not, to
+	// its diff as GitHub shows it: the lines inline comments can go on.
+	anchorDiffs map[string]string
 
 	// Refresh tracking: when non-empty, PRFetchedMsg compares OIDs to skip no-op refreshes
 	refreshOldOid string
@@ -607,6 +611,7 @@ func computeHashes(prNumber, base, head string, files []git.PRFile) tea.Cmd {
 		// Compute diff hashes for all files and store raw diffs
 		hashes := make(map[string]string, len(files))
 		rawDiffs := make(map[string]string, len(files))
+		anchorDiffs := make(map[string]string, len(files))
 		skippedFiles := make(map[string]git.SkipReason)
 		prFiles := make(map[string]bool, len(files))
 		for _, f := range files {
@@ -617,6 +622,11 @@ func computeHashes(prNumber, base, head string, files []git.PRFile) tea.Cmd {
 				continue
 			}
 			hashes[f.Path] = git.HashDiff(rawDiff)
+			if d, err := git.GetAnchorDiff(base, head, f, rawDiff); err != nil {
+				log.Printf("Warning: no anchor diff for %s, its findings go in the review body: %v", f.Path, err)
+			} else {
+				anchorDiffs[f.Path] = d
+			}
 
 			// Filter out binary/generated/large files from AI review
 			if skip, reason := git.ShouldSkipForAI(f.Path, rawDiff); skip {
@@ -635,7 +645,7 @@ func computeHashes(prNumber, base, head string, files []git.PRFile) tea.Cmd {
 			log.Printf("Warning: failed to save state: %v", err)
 		}
 
-		return DiffHashedMsg{State: st, RawDiffs: rawDiffs, SkippedFiles: skippedFiles, Err: nil}
+		return DiffHashedMsg{State: st, RawDiffs: rawDiffs, AnchorDiffs: anchorDiffs, SkippedFiles: skippedFiles, Err: nil}
 	}
 }
 
@@ -679,7 +689,25 @@ func createComment(prNumber, commitSHA, path, body string, line int, side string
 
 // ── Finding publish/pipe commands ───────────────────────────────────────
 
-func publishFindingAsComment(prNumber, commitSHA string, f state.ReviewFinding) tea.Cmd {
+// publishFindingAsComment posts f as an inline comment. diffs (path →
+// PR diff, nil = unchecked) decide the line: a blank line moves to
+// nearby code, and a line outside the diff is refused up front rather
+// than sent for GitHub to reject.
+func publishFindingAsComment(prNumber, commitSHA string, f state.ReviewFinding, diffs map[string]string) tea.Cmd {
+	if f.File == "" || f.Line <= 0 {
+		return func() tea.Msg {
+			return FindingPublishedMsg{Finding: f, Err: fmt.Errorf("finding has no file line to comment on; post it as a PR comment instead")}
+		}
+	}
+	if diffs != nil {
+		line, ok := review.AnchorLine(diffs[f.File], f.Line)
+		if !ok {
+			return func() tea.Msg {
+				return FindingPublishedMsg{Finding: f, Err: fmt.Errorf("%s:%d is not in the PR diff; post it as a PR comment instead", f.File, f.Line)}
+			}
+		}
+		f.Line = line
+	}
 	return func() tea.Msg {
 		body := formatFindingAsMarkdown(f)
 		comment, err := git.CreateReviewComment(prNumber, commitSHA, f.File, body, f.Line, "RIGHT")
@@ -687,23 +715,27 @@ func publishFindingAsComment(prNumber, commitSHA string, f state.ReviewFinding) 
 	}
 }
 
-func publishBatchReview(prNumber, commitSHA string, sr *state.ReviewOutput) tea.Cmd {
-	return func() tea.Msg {
-		if sr == nil {
+// publishBatchReview submits sr's findings as one GitHub review, laid
+// out by plan (review.PlanPost over sr.Findings, like the headless
+// --post): findings anchored on the PR diff inline, the rest in the
+// review body.
+func publishBatchReview(prNumber, commitSHA string, sr *state.ReviewOutput, plan review.PostPlan) tea.Cmd {
+	if sr == nil {
+		return func() tea.Msg {
 			return FindingsBatchPublishedMsg{Err: fmt.Errorf("nil ReviewOutput")}
 		}
-		comments := make([]git.ReviewFindingComment, 0, len(sr.Findings))
-		for _, f := range sr.Findings {
-			if f.File != "" && f.Line > 0 {
-				comments = append(comments, git.ReviewFindingComment{
-					Path: f.File,
-					Line: f.Line,
-					Body: formatFindingAsMarkdown(f),
-					Side: "RIGHT",
-				})
-			}
-		}
-		body := formatBatchReviewBody(sr)
+	}
+	comments := make([]git.ReviewFindingComment, 0, len(plan.Inline))
+	for _, f := range plan.Inline {
+		comments = append(comments, git.ReviewFindingComment{
+			Path: f.File,
+			Line: f.Line,
+			Body: formatFindingAsMarkdown(f),
+			Side: "RIGHT",
+		})
+	}
+	body := review.FormatReviewBody(sr, plan, "", "")
+	return func() tea.Msg {
 		err := git.SubmitReviewWithFindings(prNumber, commitSHA, body, comments)
 		return FindingsBatchPublishedMsg{Count: len(comments), Err: err}
 	}
@@ -932,6 +964,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.reviewState = msg.State
 		m.rawDiffs = msg.RawDiffs
+		m.anchorDiffs = msg.AnchorDiffs
 		m.skippedFiles = msg.SkippedFiles
 
 		// Hydrate from the latest review snapshot if one exists. The
@@ -2370,10 +2403,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				case "C":
 					// Publish ALL findings as a GitHub Review (batch)
-					m.confirmOverlay = &confirmModal{
-						action:   confirmBatchReview,
-						findings: append([]state.ReviewFinding{}, m.reviewFindings...),
-					}
+					m.confirmOverlay = m.newBatchReviewModal()
 					return m, nil
 				case "g":
 					// Post selected finding as general PR comment
@@ -3364,11 +3394,11 @@ func (m *Model) executeConfirmAction() tea.Cmd {
 	switch modal.action {
 	case confirmPublishComment:
 		if modal.finding != nil {
-			return publishFindingAsComment(m.prNumber, m.pr.HeadRefOid, *modal.finding)
+			return publishFindingAsComment(m.prNumber, m.pr.HeadRefOid, *modal.finding, m.anchorDiffs)
 		}
 	case confirmBatchReview:
-		if len(modal.findings) > 0 && m.reviewState != nil && m.reviewState.Review != nil && m.reviewState.Review.Structured != nil {
-			return publishBatchReview(m.prNumber, m.pr.HeadRefOid, m.reviewState.Review.Structured)
+		if len(modal.findings) > 0 {
+			return publishBatchReview(m.prNumber, m.pr.HeadRefOid, m.batchReviewOutput(modal.findings), modal.plan)
 		}
 	case confirmPRComment:
 		if modal.finding != nil {
@@ -3400,7 +3430,7 @@ func (m *Model) executeActionMenuItem(idx int) {
 	case idx == 1: // Post as line comment
 		m.confirmOverlay = &confirmModal{action: confirmPublishComment, finding: &f}
 	case idx == 2: // Post ALL as review
-		m.confirmOverlay = &confirmModal{action: confirmBatchReview, findings: append([]state.ReviewFinding{}, m.reviewFindings...)}
+		m.confirmOverlay = m.newBatchReviewModal()
 	case idx == 3: // Post as PR comment
 		m.confirmOverlay = &confirmModal{action: confirmPRComment, finding: &f}
 	default:
@@ -3431,7 +3461,7 @@ func (m *Model) executeActionMenuByKey(key string) bool {
 	case "c":
 		m.confirmOverlay = &confirmModal{action: confirmPublishComment, finding: &f}
 	case "C":
-		m.confirmOverlay = &confirmModal{action: confirmBatchReview, findings: append([]state.ReviewFinding{}, m.reviewFindings...)}
+		m.confirmOverlay = m.newBatchReviewModal()
 	case "g":
 		m.confirmOverlay = &confirmModal{action: confirmPRComment, finding: &f}
 	default:
