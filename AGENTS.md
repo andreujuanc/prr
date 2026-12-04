@@ -38,6 +38,7 @@ Single Go module. Entrypoint: `cmd/prr/main.go`.
 - **Codegen**: `scripts/update-models.sh` regenerates `internal/config/known_models.go` from the Gemini API. Reads the API key from `~/.config/prr/config.json`. Requires `python3`. Do not hand-edit that file.
 - **Claude Code provider** (`internal/ai/claudecode.go`): shells out to `claude -p` per request. Unlike the other providers, it does **not** drive prr's tool loop — it runs its own internal loop with a curated read-only toolset (Read/Grep/Glob + specific read-only git subcommands), and only the final text/thinking is surfaced as `ChatEvent`s. Detection is a `exec.LookPath("claude")` registered into `config.KeylessProviderAvailable` at init.
 - **Copilot CLI provider** (`internal/ai/copilotcli.go`): same model as Claude Code, shelling out to GitHub Copilot CLI (`copilot`) per request with the prompt on stdin, `--output-format json`, a minimal read-only toolset, and `--usage-output-file` for tokens and AI credits. Detection: `exec.LookPath("copilot")`. `prr review --ci` (`internal/review/ci.go`) is the GitHub Actions required-check mode built on it.
+- **Incremental reviews** (`prr review --since=<sha>`, used by `--ci` after the first review): `internal/git/delta.go` computes the lines to review (PR diff ∩ `<sha>..head`, so base-branch merges drop out); `internal/review/incremental.go` cuts the per-file diffs to those hunks before the pipeline runs and drops findings outside them. The `--ci` gate (full review / incremental / already reviewed / full on rebase) is `DecideCIGate`.
 
 ## Testing
 

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/andreujuanc/prr/internal/git"
 	"github.com/andreujuanc/prr/internal/state"
@@ -14,16 +16,11 @@ import (
 const (
 	headA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	headB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	headC = "cccccccccccccccccccccccccccccccccccccccc"
 )
 
-func gateState(head string, draft, fork bool, labels ...string) git.PRGateState {
-	st := git.PRGateState{HeadRefOid: head, IsDraft: draft, IsCrossRepository: fork}
-	for _, l := range labels {
-		st.Labels = append(st.Labels, struct {
-			Name string `json:"name"`
-		}{l})
-	}
-	return st
+func gateState(head string, draft, fork bool) git.PRGateState {
+	return git.PRGateState{HeadRefOid: head, IsDraft: draft, IsCrossRepository: fork}
 }
 
 func reviewBy(login, body string) git.PRReview {
@@ -32,57 +29,99 @@ func reviewBy(login, body string) git.PRReview {
 	return r
 }
 
+// markerReview is a trusted --ci review of head, submitted at minute m.
+func markerReview(head string, m int) git.PRReview {
+	r := reviewBy(DefaultCIReviewer, "## AI Review Summary\n\n"+ReviewMarker(head))
+	r.SubmittedAt = time.Date(2026, 12, 4, 10, m, 0, 0, time.UTC)
+	return r
+}
+
+// ancestorsOf builds a CheckSince fake: the listed commits are
+// ancestors of the head; anything else is not.
+func ancestorsOf(shas ...string) func(since, head string) error {
+	return func(since, _ string) error {
+		for _, s := range shas {
+			if s == since {
+				return nil
+			}
+		}
+		return fmt.Errorf("%s: %w", since, git.ErrSinceNotAncestor)
+	}
+}
+
 func TestDecideCIGate(t *testing.T) {
 	bot := DefaultCIReviewer
-	markA := "## AI Review Summary\n\n" + ReviewMarker(headA)
 	tests := []struct {
-		name     string
-		st       git.PRGateState
-		reviews  []git.PRReview
-		local    string
-		want     CIAction
-		rereview bool
+		name      string
+		st        git.PRGateState
+		reviews   []git.PRReview
+		local     string
+		ancestors []string
+		want      CIAction
+		since     string // expected incremental base ("" = full review)
 	}{
 		{name: "draft skips", st: gateState(headA, true, false), local: headA, want: CISkip},
 		// Forks: the Actions token cannot post or use Copilot, so the
 		// required check must fail (admins bypass), never pass silently.
 		{name: "fork fails", st: gateState(headA, false, true), local: headA, want: CIFail},
-		{name: "fresh PR reviews", st: gateState(headA, false, false), local: headA, want: CIReview},
+		{name: "no marker: full review", st: gateState(headA, false, false), local: headA, want: CIReview},
 		// A checkout that is not the PR head (stale run or wrong ref)
 		// must not review — and must not pass either.
 		{name: "local checkout not PR head fails", st: gateState(headA, false, false), local: headB, want: CIFail},
-		{name: "trusted marker skips", st: gateState(headB, false, false),
-			reviews: []git.PRReview{reviewBy(bot, markA)}, local: headB, want: CISkip},
+		{name: "marker on head: already reviewed", st: gateState(headB, false, false),
+			reviews: []git.PRReview{markerReview(headB, 1)}, local: headB, want: CISkip},
+		// New commits since the last review: review just those.
+		{name: "older marker: incremental", st: gateState(headB, false, false),
+			reviews: []git.PRReview{markerReview(headA, 1)}, local: headB, ancestors: []string{headA},
+			want: CIReview, since: headA},
+		// The latest trusted review decides, whatever the list order.
+		{name: "latest marker by submit time", st: gateState(headC, false, false),
+			reviews: []git.PRReview{markerReview(headB, 2), markerReview(headA, 1)}, local: headC, ancestors: []string{headA, headB},
+			want: CIReview, since: headB},
 		// Anyone can paste the marker; only the CI identity's counts,
-		// or the required review could be bypassed.
-		{name: "untrusted marker ignored", st: gateState(headA, false, false),
-			reviews: []git.PRReview{reviewBy("mallory", markA)}, local: headA, want: CIReview},
-		{name: "rereview label reviews again", st: gateState(headB, false, false, CIRereviewLabel),
-			reviews: []git.PRReview{reviewBy(bot, markA)}, local: headB, want: CIReview, rereview: true},
-		{name: "rereview label but current head already reviewed", st: gateState(headA, false, false, CIRereviewLabel),
-			reviews: []git.PRReview{reviewBy(bot, markA)}, local: headA, want: CISkip},
-		{name: "rereview label on unreviewed PR is a plain review", st: gateState(headA, false, false, CIRereviewLabel),
-			local: headA, want: CIReview},
+		// or the required review could be bypassed (or shrunk to an
+		// incremental one).
+		{name: "untrusted marker ignored", st: gateState(headB, false, false),
+			reviews: []git.PRReview{reviewBy("mallory", ReviewMarker(headB)), reviewBy("mallory", ReviewMarker(headA))},
+			local:   headB, ancestors: []string{headA}, want: CIReview},
+		// Rebase / force-push: the reviewed commit is not in the head's
+		// history, so a diff from it means nothing: review in full.
+		{name: "marker not an ancestor: full review", st: gateState(headB, false, false),
+			reviews: []git.PRReview{markerReview(headA, 1)}, local: headB, want: CIReview},
+		{name: "reviews without a marker don't count", st: gateState(headB, false, false),
+			reviews: []git.PRReview{markerReview(headA, 1), reviewBy(bot, "a comment from the bot")}, local: headB, ancestors: []string{headA},
+			want: CIReview, since: headA},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := DecideCIGate(tt.st, tt.reviews, tt.local, bot)
-			if got.Action != tt.want || got.Rereview != tt.rereview {
-				t.Errorf("got action=%v rereview=%v (%q), want action=%v rereview=%v", got.Action, got.Rereview, got.Message, tt.want, tt.rereview)
+			got := DecideCIGate(tt.st, tt.reviews, tt.local, bot, ancestorsOf(tt.ancestors...))
+			if got.Action != tt.want || got.Since != tt.since {
+				t.Errorf("got action=%v since=%q (%q), want action=%v since=%q", got.Action, got.Since, got.Message, tt.want, tt.since)
 			}
 		})
+	}
+}
+
+func TestDecideCIGate_FallbackSaysWhy(t *testing.T) {
+	missing := func(since, _ string) error { return fmt.Errorf("%s: %w", since, git.ErrSinceMissing) }
+	got := DecideCIGate(gateState(headB, false, false), []git.PRReview{markerReview(headA, 1)}, headB, DefaultCIReviewer, missing)
+	if got.Action != CIReview || got.Since != "" || !strings.Contains(got.Message, "fetch-depth: 0") {
+		t.Errorf("missing marker commit: %+v", got)
+	}
+	got = DecideCIGate(gateState(headB, false, false), []git.PRReview{markerReview(headA, 1)}, headB, DefaultCIReviewer, ancestorsOf())
+	if !strings.Contains(got.Message, "in full") || !strings.Contains(got.Message, "rebased or force-pushed") {
+		t.Errorf("non-ancestor message = %q", got.Message)
 	}
 }
 
 // fakeCI is a scripted CIGitHub: successive GateState calls return
 // states[0], states[1], … (the last one repeats).
 type fakeCI struct {
-	states       []git.PRGateState
-	calls        int
-	reviews      []git.PRReview
-	local        string
-	removeErr    error
-	removedLabel string
+	states    []git.PRGateState
+	calls     int
+	reviews   []git.PRReview
+	local     string
+	ancestors []string
 }
 
 func (f *fakeCI) GateState(string) (git.PRGateState, error) {
@@ -92,9 +131,8 @@ func (f *fakeCI) GateState(string) (git.PRGateState, error) {
 }
 func (f *fakeCI) Reviews(string) ([]git.PRReview, error) { return f.reviews, nil }
 func (f *fakeCI) LocalHead() (string, error)             { return f.local, nil }
-func (f *fakeCI) RemoveLabel(_, label string) error {
-	f.removedLabel = label
-	return f.removeErr
+func (f *fakeCI) CheckSince(since, head string) error {
+	return ancestorsOf(f.ancestors...)(since, head)
 }
 
 func okResult(head string) *PRReviewResult {
@@ -105,25 +143,27 @@ func okResult(head string) *PRReviewResult {
 }
 
 type ciHarness struct {
-	gh       *fakeCI
-	result   *PRReviewResult
-	reviewEr error
-	postErr  error
-	reviewed bool
-	posted   string // head SHA passed to Post
-	out      bytes.Buffer
+	gh          *fakeCI
+	result      *PRReviewResult
+	reviewEr    error
+	postErr     error
+	reviewed    bool
+	reviewSince string // since passed to Review
+	posted      string // head SHA passed to Post
+	postScope   ReviewScope
+	out         bytes.Buffer
 }
 
 func (h *ciHarness) run() error {
 	return RunCI(context.Background(), CIRun{
 		PR: "7",
 		GH: h.gh,
-		Review: func(context.Context) (*PRReviewResult, error) {
-			h.reviewed = true
+		Review: func(_ context.Context, since string) (*PRReviewResult, error) {
+			h.reviewed, h.reviewSince = true, since
 			return h.result, h.reviewEr
 		},
-		Post: func(head string, _ *state.ReviewOutput) (int, error) {
-			h.posted = head
+		Post: func(head string, _ *state.ReviewOutput, scope ReviewScope) (int, error) {
+			h.posted, h.postScope = head, scope
 			return 0, h.postErr
 		},
 		Out: &h.out,
@@ -135,18 +175,65 @@ func TestRunCI_ReviewsAndPostsWithGateHead(t *testing.T) {
 	if err := h.run(); err != nil {
 		t.Fatalf("RunCI: %v", err)
 	}
-	if h.posted != headA {
-		t.Errorf("posted head = %q, want %q", h.posted, headA)
+	if h.posted != headA || h.reviewSince != "" || h.postScope != (ReviewScope{}) {
+		t.Errorf("posted=%q since=%q scope=%+v, want a full review of %q", h.posted, h.reviewSince, h.postScope, headA)
 	}
-	if h.gh.removedLabel != "" {
-		t.Errorf("label removed without a rereview: %q", h.gh.removedLabel)
+}
+
+// A push after the first review is reviewed from the last marker and
+// posted as an incremental review recording the new head.
+func TestRunCI_IncrementalReview(t *testing.T) {
+	gh := &fakeCI{
+		states:    []git.PRGateState{gateState(headB, false, false)},
+		reviews:   []git.PRReview{markerReview(headA, 1)},
+		local:     headB,
+		ancestors: []string{headA},
+	}
+	res := okResult(headB)
+	res.FilesReviewed = 2
+	h := &ciHarness{gh: gh, result: res}
+	if err := h.run(); err != nil {
+		t.Fatalf("RunCI: %v", err)
+	}
+	if h.reviewSince != headA {
+		t.Errorf("review since = %q, want %q", h.reviewSince, headA)
+	}
+	if h.posted != headB || h.postScope != (ReviewScope{Since: headA, Files: 2}) {
+		t.Errorf("posted=%q scope=%+v", h.posted, h.postScope)
+	}
+}
+
+// Nothing new (e.g. the push only merged the base branch): pass the
+// check without posting, so the marker stays on the older commit.
+func TestRunCI_NothingNewPassesWithoutPosting(t *testing.T) {
+	gh := &fakeCI{
+		states:    []git.PRGateState{gateState(headB, false, false)},
+		reviews:   []git.PRReview{markerReview(headA, 1)},
+		local:     headB,
+		ancestors: []string{headA},
+	}
+	h := &ciHarness{gh: gh, reviewEr: fmt.Errorf("%w since aaaaaaa", ErrNothingToReview)}
+	if err := h.run(); err != nil {
+		t.Fatalf("empty delta must pass the check, got %v", err)
+	}
+	if h.posted != "" {
+		t.Error("empty delta must not post")
+	}
+	if !strings.Contains(h.out.String(), "nothing new to review since aaaaaaa") {
+		t.Errorf("output = %q", h.out.String())
+	}
+
+	// A full review has no "nothing new": the same error fails closed.
+	full := &ciHarness{gh: &fakeCI{states: []git.PRGateState{gateState(headA, false, false)}, local: headA}, reviewEr: ErrNothingToReview}
+	if err := full.run(); err == nil {
+		t.Error("full review: ErrNothingToReview must fail the check")
 	}
 }
 
 func TestRunCI_SkipsDoNotReview(t *testing.T) {
 	for name, gh := range map[string]*fakeCI{
 		"draft":            {states: []git.PRGateState{gateState(headA, true, false)}, local: headA},
-		"already reviewed": {states: []git.PRGateState{gateState(headA, false, false)}, local: headA, reviews: []git.PRReview{reviewBy(DefaultCIReviewer, ReviewMarker(headA))}},
+		"already reviewed": {states: []git.PRGateState{gateState(headA, false, false)}, local: headA, reviews: []git.PRReview{markerReview(headA, 1)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := &ciHarness{gh: gh, result: okResult(headA)}
@@ -212,31 +299,6 @@ func TestRunCI_FailsClosed(t *testing.T) {
 	}
 }
 
-func TestRunCI_RereviewRemovesLabel(t *testing.T) {
-	gh := &fakeCI{
-		states:  []git.PRGateState{gateState(headB, false, false, CIRereviewLabel)},
-		reviews: []git.PRReview{reviewBy(DefaultCIReviewer, ReviewMarker(headA))},
-		local:   headB,
-	}
-	h := &ciHarness{gh: gh, result: okResult(headB)}
-	if err := h.run(); err != nil {
-		t.Fatalf("RunCI: %v", err)
-	}
-	if h.posted != headB || gh.removedLabel != CIRereviewLabel {
-		t.Errorf("posted=%q removed=%q", h.posted, gh.removedLabel)
-	}
-
-	// The review is posted; failing to clear the label only warns.
-	gh2 := &fakeCI{states: gh.states, reviews: gh.reviews, local: headB, removeErr: errors.New("403")}
-	h2 := &ciHarness{gh: gh2, result: okResult(headB)}
-	if err := h2.run(); err != nil {
-		t.Fatalf("label removal failure must not fail the check: %v", err)
-	}
-	if !strings.Contains(h2.out.String(), "warning") {
-		t.Errorf("expected a warning, got %q", h2.out.String())
-	}
-}
-
 func TestRunCI_TrustedOverride(t *testing.T) {
 	gh := &fakeCI{
 		states:  []git.PRGateState{gateState(headA, false, false)},
@@ -246,8 +308,8 @@ func TestRunCI_TrustedOverride(t *testing.T) {
 	h := &ciHarness{gh: gh, result: okResult(headA)}
 	err := RunCI(context.Background(), CIRun{
 		PR: "7", Trusted: "my-app[bot]", GH: gh, Out: &h.out,
-		Review: func(context.Context) (*PRReviewResult, error) { h.reviewed = true; return h.result, nil },
-		Post:   func(string, *state.ReviewOutput) (int, error) { return 0, nil },
+		Review: func(context.Context, string) (*PRReviewResult, error) { h.reviewed = true; return h.result, nil },
+		Post:   func(string, *state.ReviewOutput, ReviewScope) (int, error) { return 0, nil },
 	})
 	if err != nil || h.reviewed {
 		t.Errorf("marker from the configured reviewer should skip: err=%v reviewed=%v", err, h.reviewed)

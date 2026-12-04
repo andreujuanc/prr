@@ -63,6 +63,19 @@ type PRReviewOptions struct {
 	// before recheck and all later phases run. One of "critical",
 	// "high", "medium", "low", "nit". Empty = no filtering.
 	MinSeverity string
+
+	// Since, when set, makes the review incremental: only the PR
+	// changes made since this commit are reviewed (see
+	// IncrementalScope). It must be an ancestor of the PR head. An
+	// incremental run neither reads nor writes the per-PR cache, whose
+	// entries are keyed to the full diff. When nothing changed, the
+	// run returns ErrNothingToReview before any model call.
+	Since string
+
+	// PriorFindingsBy limits the earlier prr findings an incremental
+	// review is shown (so it does not repeat them) to comments by this
+	// login. Empty = any comment carrying prr's signature.
+	PriorFindingsBy string
 }
 
 // PRReviewResult holds the output of a headless PR review.
@@ -72,6 +85,10 @@ type PRReviewResult struct {
 
 	// FilesReviewed is the number of files reviewed.
 	FilesReviewed int
+
+	// Since is the commit an incremental review started from; empty
+	// for a full review.
+	Since string
 
 	// Review is the synthesized review output.
 	Review *state.AIReview
@@ -205,13 +222,44 @@ func RunPRReview(
 	// path and the TUI path go through there.
 	prMeta := BuildPRMeta(pr)
 
+	// Incremental review: keep only the files and hunks changed since
+	// opts.Since, before any model call, and tell every prompt so.
+	var scope *IncrementalScope
+	coreState := reviewState
+	if opts.Since != "" {
+		headRef := "origin/" + head
+		if err := git.CheckSince(opts.Since, headRef); err != nil {
+			return nil, fmt.Errorf("--since: %w (review the whole PR instead)", err)
+		}
+		changed, err := git.ChangedSince("origin/"+base, headRef, opts.Since)
+		if err != nil {
+			return nil, fmt.Errorf("computing changes since %s: %w", shortSHA(opts.Since), err)
+		}
+		rawDiffs, scope = restrictToIncremental(rawDiffs, changed, opts.Since)
+		if len(rawDiffs) == 0 {
+			return nil, fmt.Errorf("%w since %s", ErrNothingToReview, shortSHA(opts.Since))
+		}
+		onProgress("fetch", fmt.Sprintf("Incremental review since %s: %d file(s) changed", shortSHA(opts.Since), len(rawDiffs)))
+		prMeta += scope.PromptSection()
+		if comments, err := git.FetchReviewComments(opts.PRNumber); err != nil {
+			log.Printf("incremental: earlier prr findings unavailable (non-fatal): %v", err)
+		} else {
+			prMeta += priorFindingsSection(comments, opts.PriorFindingsBy)
+		}
+		// The per-PR cache is keyed to full diffs: reading it would
+		// reuse full-diff AOIs, writing it would leave incremental
+		// results for a later full review.
+		coreState = nil
+	}
+
 	// Run the shared core pipeline.
 	var rr Reporter = &progressReporter{onProgress: onProgress}
 	coreResult, err := RunReviewCore(ctx, reviewClient, aoiClient, CoreOptions{
 		PRMeta:             prMeta,
 		RawDiffs:           rawDiffs,
 		CustomInstructions: opts.CustomInstructions,
-		ReviewState:        reviewState,
+		ReviewState:        coreState,
+		Incremental:        scope,
 		ParallelReviews:    opts.ParallelReviews,
 		Base:               base,
 		Head:               head,
@@ -237,9 +285,11 @@ func RunPRReview(
 		for path, patch := range rawDiffs {
 			hunks[path] = ParseHunkRanges(patch)
 		}
-		_, dropped := ValidateAndNormalize(coreResult.StructuredReview, pr.Files, hunks)
+		dropped := DropOutsideIncrementalRange(coreResult.StructuredReview, scope)
+		_, invalid := ValidateAndNormalize(coreResult.StructuredReview, pr.Files, hunks)
+		dropped = append(dropped, invalid...)
 		if len(dropped) > 0 {
-			log.Printf("validation: dropped %d malformed finding(s)", len(dropped))
+			log.Printf("validation: dropped %d finding(s)", len(dropped))
 			for _, d := range dropped {
 				log.Printf("  - %q (%s): %s", d.Title, d.File, d.Reason)
 			}
@@ -249,6 +299,7 @@ func RunPRReview(
 	return &PRReviewResult{
 		PR:               pr,
 		FilesReviewed:    len(rawDiffs),
+		Since:            opts.Since,
 		Review:           coreResult.Review,
 		StructuredReview: coreResult.StructuredReview,
 		DeepFindings:     coreResult.DeepFindings,
@@ -695,6 +746,11 @@ type CoreOptions struct {
 	// before recheck and synthesis run. One of "critical", "high",
 	// "medium", "low", "nit". Empty = no filtering.
 	MinSeverity string
+
+	// Incremental, when set, is the range of an incremental review:
+	// RawDiffs are already cut to it; the AOI re-diff is cut the same
+	// way, and deep findings outside it are dropped before recheck.
+	Incremental *IncrementalScope
 }
 
 // CoreResult holds the output of the shared review pipeline core.
@@ -842,6 +898,9 @@ func RunReviewCore(
 					log.Printf("AOI re-diff failed for %s (falling back to 3-line): %v", filePath, err)
 					aoiDiffs[filePath] = opts.RawDiffs[filePath]
 				} else {
+					if opts.Incremental != nil {
+						d = opts.Incremental.FilterDiff(filePath, d)
+					}
 					aoiDiffs[filePath] = d
 				}
 			}
@@ -1155,6 +1214,9 @@ func RunReviewCore(
 				deepFindings = filtered
 				log.Printf("Filtered out %d finding(s) below severity %q", dropped, opts.MinSeverity)
 			}
+		}
+		if opts.Incremental != nil {
+			deepFindings = opts.Incremental.filterDeepFindings(deepFindings)
 		}
 
 		AppendDeepFindings(&allFindings, allFileFindings, deepFindings)

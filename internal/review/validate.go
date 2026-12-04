@@ -112,6 +112,31 @@ func ValidateAndNormalize(
 	return in, dropped
 }
 
+// DropOutsideIncrementalRange removes, in an incremental review, the
+// findings that are not on a line changed since the last review (see
+// IncrementalScope.keepFinding). Call it before ValidateAndNormalize:
+// snapping an old-code finding to the nearest hunk could pin it on a
+// new line. A nil scope (full review) drops nothing.
+func DropOutsideIncrementalRange(in *state.ReviewOutput, scope *IncrementalScope) []DroppedFinding {
+	if in == nil || scope == nil {
+		return nil
+	}
+	kept := in.Findings[:0]
+	var dropped []DroppedFinding
+	for _, f := range in.Findings {
+		if scope.keepFinding(normaliseFilePath(f.File), f.Line) {
+			kept = append(kept, f)
+			continue
+		}
+		dropped = append(dropped, DroppedFinding{
+			Title: f.Title, File: f.File,
+			Reason: "outside incremental range (unchanged since " + shortSHA(scope.Since) + ")",
+		})
+	}
+	in.Findings = kept
+	return dropped
+}
+
 // normaliseSeverity lowercases the input and clamps to the enum. Unknown
 // values become "low" — preserving the finding under the safest bucket
 // rather than dropping it for a label mismatch.

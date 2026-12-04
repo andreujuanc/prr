@@ -21,12 +21,13 @@ import (
 // make blocking). Severity counts still cover every finding.
 //
 // The body always ends with ReviewMarker(commitSHA), which is how
-// `prr review --ci` recognises a PR it has already reviewed. A review
+// `prr review --ci` recognises what it has already reviewed. A review
 // with zero findings is still posted, with a short "no findings" body.
+// scope says whether the review was incremental; the body says so.
 //
 // Mirrors the TUI's batch-submit path (publishBatchReview) so headless
 // and interactive runs produce equivalent reviews on GitHub.
-func PostStructuredReview(prNumber, commitSHA string, sr *state.ReviewOutput, minSeverity string) (posted int, err error) {
+func PostStructuredReview(prNumber, commitSHA string, sr *state.ReviewOutput, minSeverity string, scope ReviewScope) (posted int, err error) {
 	if sr == nil {
 		return 0, fmt.Errorf("nil ReviewOutput")
 	}
@@ -40,11 +41,31 @@ func PostStructuredReview(prNumber, commitSHA string, sr *state.ReviewOutput, mi
 			Side: "RIGHT",
 		})
 	}
-	body := formatBatchBody(sr, lower, minSeverity) + "\n\n" + ReviewMarker(commitSHA)
+	body := formatBatchBody(sr, lower, minSeverity, scope.note(commitSHA)) + "\n\n" + ReviewMarker(commitSHA)
 	if err := git.SubmitReviewWithFindings(prNumber, commitSHA, body, comments); err != nil {
 		return 0, err
 	}
 	return len(comments), nil
+}
+
+// ReviewScope is what a posted review covered. The zero value is a
+// full review of the PR.
+type ReviewScope struct {
+	Since string // incremental: the changes since this commit
+	Files int    // incremental: files with changes in range
+}
+
+// note is the body line announcing an incremental review; "" for a
+// full review.
+func (s ReviewScope) note(head string) string {
+	if s.Since == "" {
+		return ""
+	}
+	files := "files"
+	if s.Files == 1 {
+		files = "file"
+	}
+	return fmt.Sprintf("Incremental review of `%s..%s` (%d %s): only the changes since the last prr review.", shortSHA(s.Since), shortSHA(head), s.Files, files)
 }
 
 // splitByPostSeverity splits the findings that can be anchored to a
@@ -72,20 +93,25 @@ func formatFindingMarkdown(f state.ReviewFinding) string {
 	if f.Suggestion != "" {
 		fmt.Fprintf(&b, "\n> **Suggestion:** %s\n", f.Suggestion)
 	}
-	b.WriteString("\n---\n_Posted by [prr](https://github.com/andreujuanc/prr) AI review_")
+	b.WriteString("\n---\n" + prrCommentSignature)
 	return b.String()
 }
 
-func formatBatchBody(sr *state.ReviewOutput, lower []state.ReviewFinding, minSeverity string) string {
+func formatBatchBody(sr *state.ReviewOutput, lower []state.ReviewFinding, minSeverity, scopeNote string) string {
 	counts := severityCounts(sr.Findings)
 	files := uniqueFindingFiles(sr.Findings)
 	var b strings.Builder
 	b.WriteString("## AI Review Summary\n\n")
+	if scopeNote != "" {
+		b.WriteString(scopeNote + "\n\n")
+	}
 	if sr.Summary != "" {
 		b.WriteString(sr.Summary)
 		b.WriteString("\n\n")
 	}
-	if len(sr.Findings) == 0 {
+	if len(sr.Findings) == 0 && scopeNote != "" {
+		b.WriteString("**No new findings.**\n")
+	} else if len(sr.Findings) == 0 {
 		b.WriteString("**No findings.**\n")
 	} else {
 		fmt.Fprintf(&b, "**%d findings** across %d files: %s\n", len(sr.Findings), len(files), counts)

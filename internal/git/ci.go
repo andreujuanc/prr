@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os/exec"
+	"time"
 )
 
 // PRGateState is the subset of PR state `prr review --ci` decides on.
@@ -13,19 +13,6 @@ type PRGateState struct {
 	IsDraft           bool   `json:"isDraft"`
 	HeadRefOid        string `json:"headRefOid"`
 	IsCrossRepository bool   `json:"isCrossRepository"` // head branch lives in a fork
-	Labels            []struct {
-		Name string `json:"name"`
-	} `json:"labels"`
-}
-
-// HasLabel reports whether the PR carries the named label.
-func (s PRGateState) HasLabel(name string) bool {
-	for _, l := range s.Labels {
-		if l.Name == name {
-			return true
-		}
-	}
-	return false
 }
 
 // PRReview is one submitted review on a PR, as returned by the REST API.
@@ -35,12 +22,13 @@ type PRReview struct {
 	User struct {
 		Login string `json:"login"` // REST form: bots carry the "[bot]" suffix
 	} `json:"user"`
-	CommitID string `json:"commit_id"`
+	CommitID    string    `json:"commit_id"`
+	SubmittedAt time.Time `json:"submitted_at"` // zero for a pending review
 }
 
-// FetchPRGateState returns draft/fork/head/label state for a PR.
+// FetchPRGateState returns draft/fork/head state for a PR.
 func FetchPRGateState(prNumber string) (PRGateState, error) {
-	out, err := ghOutput("pr", "view", prNumber, "--json", "isDraft,headRefOid,isCrossRepository,labels")
+	out, err := ghOutput("pr", "view", prNumber, "--json", "isDraft,headRefOid,isCrossRepository")
 	if err != nil {
 		return PRGateState{}, err
 	}
@@ -76,13 +64,6 @@ func FetchPRReviews(prNumber string) ([]PRReview, error) {
 		return nil, fmt.Errorf("failed to parse PR reviews: %v", err)
 	}
 	return reviews, nil
-}
-
-// RemovePRLabel removes a label from a PR (PRs are issues for labels).
-func RemovePRLabel(prNumber, label string) error {
-	_, err := ghOutput("api", "--method", "DELETE",
-		fmt.Sprintf("repos/{owner}/{repo}/issues/%s/labels/%s", prNumber, url.PathEscape(label)))
-	return err
 }
 
 // LocalHead returns the commit checked out in the current directory.

@@ -234,7 +234,8 @@ prr review 42 --output=review.json --bug-priors --quiet
 | `--post` | Post the findings to the PR as one GitHub review (a comment, not an approval or rejection) |
 | `--yes`, `-y` | Don't ask before `--post` (required without a TTY) |
 | `--post-min-severity=<lvl>` | Post findings below `<lvl>` as a collapsed list in the review body instead of inline comments (env `PRR_POST_MIN_SEVERITY`, config `post_min_severity`; default: all inline) |
-| `--ci` | Required-check mode for GitHub Actions: implies `--post --yes`, plain log output, reviews each PR once, fails closed. See [Automatic reviews on every PR](#automatic-reviews-on-every-pr-github-org-ruleset) |
+| `--since=<sha>` | Incremental review: only the PR changes made since commit `<sha>` (which must be an ancestor of the PR head; base-branch merges are left out), with findings limited to those lines. Exits 0 with `nothing new to review since <sha>` when there are none. Runs without the per-PR cache |
+| `--ci` | Required-check mode for GitHub Actions: implies `--post --yes`, plain log output, reviews the whole PR once and then each push incrementally, fails closed. See [Automatic reviews on every PR](#automatic-reviews-on-every-pr-github-org-ruleset) |
 | `--quiet`, `-q` | Suppress terminal output (use with `--output`) |
 | `--debug` | Print LLM tool calls, prompts, and responses to stderr (`PRR_DEBUG_VERBOSE=1` for full prompts) |
 
@@ -261,7 +262,6 @@ Ruleset workflows ignore the `types`, `paths` and `branches` filters of `on: pul
 - GitHub Enterprise Cloud organization (required workflows in rulesets and org-billed Copilot for Actions).
 - Copilot policy **Allow use of Copilot CLI billed to the organization** enabled for the org.
 - The models you pick enabled in the org's Copilot **model policies** (prr accepts any model ID your org offers under `copilot-cli/`).
-- A `prr:rereview` label in each repo if you want to use it (`gh label create prr:rereview`).
 
 **The central workflow**
 
@@ -271,7 +271,7 @@ on: pull_request
 
 permissions:
   contents: read
-  pull-requests: write   # post the review, remove the prr:rereview label
+  pull-requests: write   # post the review
   copilot-requests: write # Copilot CLI billed to the org via the job token
 
 jobs:
@@ -310,18 +310,21 @@ The checkout must be the PR head commit (`ref: …head.sha`): the default checko
 
 **Behaviour**
 
-- **Once per PR.** Every review prr posts ends with a hidden marker, `<!-- prr-review head=<sha> -->`. If the PR already has a review with that marker from the CI identity, later pushes pass the check without a new review (`already reviewed`). Only markers in reviews by `github-actions[bot]` count (override with `PRR_CI_REVIEWER`): a marker pasted by anyone else is ignored, so it can't be used to skip the review.
-- **Reviewing again.** Add the `prr:rereview` label; the next push (or a re-run of the job) reviews the current head and removes the label. The label alone doesn't start a run: `labeled` events don't trigger ruleset workflows.
+- **Full review first, then incremental.** Every review prr posts ends with a hidden marker, `<!-- prr-review head=<sha> -->`. A PR without one gets a full review. On each later push, prr reviews only what changed since the commit in the latest marker (`incremental review of <old>..<new>`), and the posted review starts with ``Incremental review of `<old>..<new>` (N files)``. If the head is the commit already reviewed (e.g. a re-run), the check passes without a new review (`already reviewed`). Only markers in reviews by `github-actions[bot]` count (override with `PRR_CI_REVIEWER`): a marker pasted by anyone else is ignored, so it can't be used to skip or shrink the review.
+- **What "changed" means.** Lines that are part of the PR diff (what a full review covers) *and* changed since the last reviewed commit. Code brought in by merging the base branch into the PR is not reviewed, nor are files only touched by that merge. Deleted files have nothing to comment on; a renamed file counts only for the lines edited in it; deleting lines counts as a change next to the gap. Each file's diff is cut down to the hunks holding the new lines, and findings on any other line are dropped. The model also sees prr's earlier inline findings so it doesn't post them again.
+- **Nothing new** (the push only merged the base branch, renamed or deleted files, or touched files prr doesn't review): the check passes without posting (`nothing new to review since <sha>`). The marker stays on the older commit, so the next push is diffed from it and still covers everything.
+- **Rebase or force-push.** When the last reviewed commit is no longer in the PR's history (or not in the checkout: keep `fetch-depth: 0`), prr reviews the whole PR again and logs why.
+- **Earlier comments.** Inline comments on lines that later change become *outdated* on GitHub, but they are still open conversations: with conversation resolution required, they still have to be resolved before merge.
 - **Drafts** are skipped (`skipped: draft PR`, check passes). Caveat: after *Ready for review* that green check stays until the next push, so a PR can be marked ready and merged without a prr review; keep code-owner/human review required.
 - **Fork PRs fail** the check: the Actions token of a fork PR can neither use Copilot nor post reviews. An admin on the bypass list can merge them.
 - **Fail closed.** Any failure — gh/API error, a model call or the synthesis failing, posting failing — fails the check, and nothing partial is posted. Re-run the job to retry.
 - **Head moved.** If a new commit is pushed while a review runs, nothing is posted and the run passes (`head moved; newer run will review`): the run for the new commit reviews it.
-- A clean PR still gets a short "No findings" review, so the marker exists.
+- A clean PR still gets a short "No findings" review (an incremental one: "No new findings"), so the marker moves to the reviewed head.
 - Reviews are posted as `github-actions[bot]`, as a comment (never an approval or a change request).
 
 **Cost**
 
-Each prr model call is one Copilot CLI session, billed in AI credits; the job log ends with the run's credits per lane (`[credits]`). The CLI adds its own system prompt and tool definitions to every call (~20k tokens); after the first call of a run most of that is served from the prompt cache (~10% of the input price), and prr keeps it small and identical across calls (read-only tools only, no MCP servers, no repo instructions). The main levers: review once per PR (the default), skip drafts, a cheaper fast model or a lower `PRR_AOI_EFFORT` for the pre-scan, `PRR_REVIEW_EFFORT` for deep review, and `PRR_COPILOT_MAX_AI_CREDITS` as a per-call safety cap (the CLI minimum is 30; a call that hits it fails the check).
+Each prr model call is one Copilot CLI session, billed in AI credits; the job log ends with the run's credits per lane (`[credits]`). The CLI adds its own system prompt and tool definitions to every call (~20k tokens); after the first call of a run most of that is served from the prompt cache (~10% of the input price), and prr keeps it small and identical across calls (read-only tools only, no MCP servers, no repo instructions). An incremental review costs roughly in proportion to the change it reviews (only the changed files reach the pre-scan, deep review and recheck), plus a fixed overhead per run for discovery (project context, runtime model, PR brief) and synthesis; a push with nothing new makes no model call. The main levers: incremental reviews (the default), skip drafts, a cheaper fast model or a lower `PRR_AOI_EFFORT` for the pre-scan, `PRR_REVIEW_EFFORT` for deep review, and `PRR_COPILOT_MAX_AI_CREDITS` as a per-call safety cap (the CLI minimum is 30; a call that hits it fails the check).
 
 ### Project audit
 
