@@ -8,22 +8,60 @@ Built with Go and [Bubble Tea](https://github.com/charmbracelet/bubbletea). Diff
 
 ## Prerequisites
 
-- [Go 1.26+](https://go.dev/dl/)
 - [gh](https://cli.github.com/) (GitHub CLI, authenticated)
-- [delta](https://github.com/dandavison/delta) (git-delta)
-- A Gemini API key
+- [delta](https://github.com/dandavison/delta) (git-delta); on Linux prr offers to install it. Not needed with `--chroma`
+- A model provider: the [`claude` CLI](#claude-code-no-api-key) signed in, or one of the others under [Providers](#providers)
+- [Go 1.27+](https://go.dev/dl/), only to build prr yourself
 
 ## Install
 
-**Download a binary** from the [latest release](https://github.com/andreujuanc/prr/releases/latest).
+```bash
+curl -fsSL https://andreujuanc.github.io/prr/install.sh | sh
+```
 
-**Or via Go:**
+The installer ([`site/install.sh`](site/install.sh), served by the project's
+[site](https://andreujuanc.github.io/prr/)) runs the same checks as the manual steps below,
+but against the release key it fetches from GitHub at that release's tag instead of the one
+in your clone. It installs into `~/.local/bin` (`PRR_INSTALL_DIR` overrides; `PRR_VERSION`
+picks a release, v1.16.0 or later) and stops at the first failed check. Needs curl and
+openssl ≥ 3.
+
+Release binaries are built for Linux (amd64 and arm64) only. On other platforms, use
+[`go install`](#build-it-yourself).
+
+**Or by hand**, from the latest release (every merge to `master` is one), checked as
+`prr update` checks it: the signature of `SHA256SUMS` against the release key in a clone of
+this repository, then the checksum. Needs git, curl and openssl ≥ 3.
+
+```bash
+git clone https://github.com/andreujuanc/prr ~/src/prr
+src=~/src/prr
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+gh=https://github.com/andreujuanc/prr/releases
+tag=$(curl -fsS -o /dev/null -w '%{redirect_url}' "$gh/latest" | sed 's|.*/tag/||'); echo "$tag"
+cd "$(mktemp -d)"
+for f in "prr-linux-$arch" SHA256SUMS SHA256SUMS.sig; do curl -fsSLO "$gh/download/$tag/$f"; done
+{ printf 'prr release %s\n' "$tag"; cat SHA256SUMS; } > signed
+openssl pkeyutl -verify -pubin -inkey "$src/internal/update/release-key.pub" -rawin -in signed -sigfile SHA256SUMS.sig
+sha256sum --check --ignore-missing SHA256SUMS
+mkdir -p ~/.local/bin && install -m 0755 "prr-linux-$arch" ~/.local/bin/prr && prr --version
+```
+
+Run it line by line: stop if `openssl` does not say `Signature Verified Successfully` or
+`sha256sum` does not say `OK`. (During a [key rotation](#the-release-key)
+`release-key.pub` holds two keys and openssl reads only the first: split the file and try
+each, as the installer does.) Releases before v1.16.0 are not signed: neither the installer
+nor `prr update` installs them.
+
+### Build it yourself
+
+Via Go (any platform Go supports):
 
 ```bash
 go install github.com/andreujuanc/prr/cmd/prr@latest
 ```
 
-**Or build from source:**
+Or from source:
 
 ```bash
 git clone https://github.com/andreujuanc/prr.git
@@ -31,25 +69,83 @@ cd prr
 go build -o prr ./cmd/prr
 ```
 
+Such builds report version `dev` (`prr --version`), so prr does not offer updates for them;
+`prr update --force` replaces one with the latest release (Linux only).
+
+## Updating
+
+Every merge to `master` is released automatically (`v<VERSION>.<n>`, e.g. `v1.16.3`, see
+[Releases](#releases-maintainers)).
+
+```bash
+prr update --check   # is there a newer release?
+prr update           # install it
+prr update --force   # also replace a dev build, or reinstall the same version
+```
+
+`prr update` works on Linux only and never downgrades. It replaces the running binary, so
+run it with permission to write there. An update is installed only when the release's
+`SHA256SUMS.sig` is a valid signature of its `SHA256SUMS` and tag, made with the release key
+(prr has its public half built in), and the binary's SHA-256 is the one listed. Only the
+release workflow on `master` can sign, so a release published any other way is refused.
+
+When a newer release exists, the TUI's header says so once a PR is open, on the right:
+`v1.16.2 → v1.16.3 available: prr update`. It asks GitHub in the background at most every
+6 hours, cached in `$XDG_STATE_HOME/prr/update-check.json` (default `~/.local/state`).
+Dev builds never check, and `PRR_UPDATE_CHECK=off` turns the check off; `prr update` still
+works.
+
 ## Setup
 
-On first run, prr creates `~/.config/prr/config.json`:
+Run `prr config` once to choose your models:
+
+```bash
+prr config
+```
+
+It walks you through picking the **strong** model (deep review, recheck, synthesis) and the **fast** model (discovery and the AOI, areas of interest, pre-scan), and the reasoning effort for Claude Code models. If a chosen provider needs credentials it asks for them: an API key for Gemini or OpenAI (checked against the provider before it is accepted), or the GitHub device sign-in for Copilot. It then shows what it will write and saves `~/.config/prr/config.json` only when you pick **Save**. Run it again at any time: your current choices are preselected, and with a working setup you can also just add or replace a provider credential.
+
+prr never writes a config on its own. If no model is configured, or the config is invalid (a model that is unknown or no longer offered, an unknown provider, missing credentials, a provider CLI that isn't installed), `prr`, `prr review` and `prr audit` say what is wrong and tell you to run `prr config`. In a terminal they offer to open the selector right away, where you can save the choice or use it for this run only. Without a terminal (CI) they exit with an error instead; set `PRR_REVIEW_MODEL` and `PRR_AOI_MODEL` there (see [Headless review](#headless-review)). A config in the old single-provider format still loads; it is converted in memory and rewritten in the new format only when you save from `prr config`.
+
+A saved config looks like this:
 
 ```json
 {
-  "provider": "gemini",
-  "api_key": "YOUR_API_KEY",
-  "model": "gemini-2.5-pro",
-  "parallel_reviews": 3,
-  "pipes": []
+  "strong_model": "claude-code/claude-opus-5-5",
+  "fast_model": "claude-code/claude-haiku-5-5",
+  "fast_effort": "low"
 }
 ```
 
-Set your API key and you're ready to go. The `pipes` array is optional — see [Pipe Targets](#pipe-targets) for configuration.
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `strong_model` | none, required | Deep review, recheck, synthesis (`provider/model-id`) |
+| `fast_model` | none, required | Discovery, AOI pre-scan (`provider/model-id`) |
+| `strong_effort`, `fast_effort` | see [below](#reasoning-effort-per-model-slot) | Reasoning effort per slot |
+| `parallel_reviews` | `3` | Concurrent review calls (TUI and `prr review`) |
+| `providers.<name>.api_key` | | API key (not needed for `claude-code`, `opencode`) |
+| `providers.<name>.base_url` | | Endpoint override (model IDs outside the list below are then accepted) |
+| `providers.<name>.max_turns` | per phase | Tool-loop cap, see [below](#capping-the-tool-loop) |
+| `theme` | | UI theme, set from the TUI (`T`) |
+| `pipes` | | See [Pipe Targets](#pipe-targets) |
 
-### Claude Code (zero-config)
+Picking a model with `m` in the TUI also saves it here. `PRR_REVIEW_MODEL` and `PRR_AOI_MODEL` (each a bare model ID or a `provider/model-id` ref) override the strong and fast slot for one run and are never saved; with both set to `claude-code` (or `opencode`) models, prr needs no config file at all. `PRR_AOI_API_KEY` can supply the fast slot's API key.
 
-If you already have the [`claude` CLI](https://docs.claude.com/claude-code) installed and signed in, prr will detect it and offer Claude Opus / Sonnet / Haiku in the model picker without any API key in `config.json`. Auth is handled by Claude Code itself (subscription, OAuth, or `ANTHROPIC_API_KEY`), which is useful in environments where you can't easily set an Anthropic API key (e.g. Claude Enterprise).
+### Providers
+
+| Provider | Auth | Models |
+|----------|------|--------|
+| `claude-code` | the `claude` CLI, signed in | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` (fast slot only) |
+| `gemini` | `api_key` | `gemini-3.1-pro-preview`, `gemini-3.5-flash`, `gemini-3.1-flash-lite` |
+| `openai` | `api_key` | `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.5-instant`, `gpt-5.4`, `gpt-5.3-codex`; `gpt-5.4-mini` and `gpt-5.4-nano` (fast slot only) |
+| `github-copilot` | `prr config` (GitHub device sign-in) | `claude-opus-4.6`, `claude-sonnet-4.6`, `gemini-3.1-pro-preview`, `gpt-5.4`, `gpt-5-mini`, `gpt-4.1`, `grok-code-fast-1` |
+| `opencode` | the `opencode` CLI (`opencode providers`) | opencode's free models, and Copilot models through opencode's sign-in |
+
+`prr config` lists every model whose provider is usable or can be set up there (providers that still need credentials are marked); `claude-code` and `opencode` models appear only when their CLI is installed. The TUI picker (`m`) lists only providers that already have credentials.
+
+### Claude Code (no API key)
+
+If you have the [`claude` CLI](https://docs.claude.com/claude-code) installed and signed in, prr detects it and needs no API key in `config.json`. Auth is handled by Claude Code itself (subscription, OAuth, or `ANTHROPIC_API_KEY`), which is useful in environments where you can't easily set an Anthropic API key (e.g. Claude Enterprise). The model ID is passed to `claude -p --model` as is.
 
 The provider runs `claude -p` per request with a curated read-only toolset (`Read`, `Grep`, `Glob`, plus specific read-only `git` subcommands) and `--permission-mode bypassPermissions`, so it never edits files and never prompts for permission.
 
@@ -59,14 +155,14 @@ The provider runs `claude -p` per request with a curated read-only toolset (`Rea
 
 ```json
 {
-  "strong_model": "claude-code/claude-opus-5",
+  "strong_model": "claude-code/claude-opus-5-5",
   "strong_effort": "medium",
-  "fast_model": "claude-code/claude-opus-5",
+  "fast_model": "claude-code/claude-opus-5-5",
   "fast_effort": "low"
 }
 ```
 
-Values: `low`, `medium`, `high`, `xhigh`, `max`. Both optional — unset leaves the strong slot on the provider's per-model default (`medium` for Opus) and the fast slot on `low`, which a 4-rep AOI benchmark found tied with `medium` on coverage while being cheaper and ~25% quicker. `PRR_CLAUDE_EFFORT` overrides both.
+Values: `low`, `medium`, `high`, `xhigh`, `max`; `prr config` asks for them when a slot uses `claude-code`. Both optional — unset leaves the strong slot on prr's per-model default (`medium` for Opus, `low` for Sonnet, the CLI's own default otherwise) and the fast slot on `low`, which a 4-rep AOI benchmark found tied with `medium` on coverage while being cheaper and ~25% quicker. `PRR_CLAUDE_EFFORT` overrides both.
 
 Effort is the most direct token lever after call count: on Opus 5, low→xhigh moved cost $0.47→$1.05 and wall-clock 282s→564s while must-find recall stayed saturated — only severity accuracy improved (46%→83%).
 
@@ -82,15 +178,23 @@ Claude Code runs its own agentic loop per request, and prr issues tens of reques
 }
 ```
 
-Use `-1` for no cap (the CLI's own behaviour). If a run reports calls that stopped at the cap, those findings came from a cut-short investigation — raise the value. Every run prints a per-phase breakdown of calls and tokens so you can see where a review's budget went, split into the fast lane (discovery, classification, pre-scan) and the strong lane (deep review, recheck, synthesis).
+Use `-1` for no cap (the CLI's own behaviour). If a run reports calls that stopped at the cap, those findings came from a cut-short investigation — raise the value. `prr review` prints a per-phase breakdown of calls and tokens (and writes it to the JSON report's `usage` key) so you can see where a review's budget went, split into the fast lane (discovery, classification, pre-scan) and the strong lane (deep review, recheck, synthesis).
 
 ## Usage
 
 ```bash
-prr 42        # Review PR #42
-prr           # Pick from open PRs
-prr --debug   # Enable debug logging
+prr 42           # Review PR #42
+prr              # Pick from open PRs
+prr --debug      # Enable debug logging
+prr --chroma     # Experimental built-in diff renderer (no delta needed)
+prr review 42    # Headless review, see below
+prr audit        # Whole-project audit, see below
+prr config       # Choose models and set up provider credentials
+prr update       # Install the latest release, see Updating
+prr --version    # Print the version
 ```
+
+Run prr inside a clone of the repository the PR belongs to.
 
 ## Modes
 
@@ -98,13 +202,13 @@ prr has three modes. The interactive TUI is the primary one; the headless modes 
 
 **Interactive TUI** (`prr <PR#>`) — three-pane terminal UI to read diffs, navigate findings, and post review comments without leaving the CLI. See [Features](#features) and [Keybindings](#keybindings).
 
-**Headless review** (`prr review <PR#>`) — runs the full multi-pass review pipeline against a single PR and emits a JSON report. Designed for CI: no TUI, no interaction. See [Headless review](#headless-review).
+**Headless review** (`prr review <PR#>`) — runs the full multi-pass review pipeline against a single PR and emits a JSON report. Designed for CI: no TUI and no prompts. See [Headless review](#headless-review).
 
 **Project audit** (`prr audit`) — scans the entire codebase (or a recent slice) for latent issues across configurable categories. Not tied to a PR. See [Project audit](#project-audit).
 
 ### Headless review
 
-Runs the same review pipeline as the TUI's `a` key, but headlessly and with JSON export. Typical use: a CI step that uploads the JSON as an artifact or posts findings to a dashboard.
+Runs the same review pipeline as the TUI's `a` key, but headlessly and with JSON export. Typical use: a CI step that uploads the JSON as an artifact or posts findings to a dashboard. It uses the models saved by `prr config`. Without a TTY and without a usable config it exits non-zero with the reason; in CI, set `PRR_REVIEW_MODEL` and `PRR_AOI_MODEL`, which override the config for that run (a config file is then needed only for an API key). In a terminal with no usable config, it offers the model selector first.
 
 ```bash
 prr review 42 --output=review.json --bug-priors --quiet
@@ -117,14 +221,17 @@ prr review 42 --output=review.json --bug-priors --quiet
 | `--no-synthesis` | Skip the synthesis pass (only emit raw findings) |
 | `--review-mode=<mode>` | `full` (default) reviews every file; `aoi-only` skips files without AOIs |
 | `--bug-priors` | Inject recent fix-shaped commits as known-failure priors |
+| `--min-severity=<lvl>` | Drop deep-review findings below `<lvl>` (`critical`, `high`, `medium`, `low`, `nit`) before recheck |
+| `--post` | Post the findings to the PR as one GitHub review (a comment, not an approval or rejection) |
+| `--yes`, `-y` | Don't ask before `--post` (required without a TTY) |
 | `--quiet`, `-q` | Suppress terminal output (use with `--output`) |
-| `--debug` | Print LLM tool calls, prompts, and responses to stderr |
+| `--debug` | Print LLM tool calls, prompts, and responses to stderr (`PRR_DEBUG_VERBOSE=1` for full prompts) |
 
-The JSON output has these top-level keys: `pr_number`, `pr_title`, `files_reviewed`, `review` (the synthesised result — verdict, summary, findings, missing tests, questions for author, and a per-file `coverage` block), and `deep_findings` (raw AOI-derived findings). The full schema lives in [`internal/state/models.go`](internal/state/models.go).
+The JSON output has these top-level keys: `pr_number`, `pr_title`, `files_reviewed`, `usage` (calls and tokens per phase), `review` (the synthesised result — verdict, summary, findings, missing tests, questions for author, and a per-file `coverage` block), and `deep_findings` (raw AOI-derived findings). The full schema lives in [`internal/state/models.go`](internal/state/models.go).
 
 ### Project audit
 
-Runs a full-project pass without a PR. Useful for periodic codebase health checks, onboarding audits, or measuring the impact of a refactor.
+Runs a full-project pass without a PR. Useful for periodic codebase health checks, onboarding audits, or measuring the impact of a refactor. It picks its models like `prr review`: from `prr config`, or `PRR_REVIEW_MODEL` / `PRR_AOI_MODEL`.
 
 ```bash
 prr audit --focus=security,correctness --audit-recent=30
@@ -144,10 +251,11 @@ prr audit --focus=security,correctness --audit-recent=30
 | `--audit-recent=<n>` | Restrict audit to files touched in the last N commits |
 | `--sibling-cluster` | Enable Phase 2.5 sibling-outlier detection (experimental) |
 | `--bug-priors` | Inject recent fix-shaped commits as known-failure priors |
+| `--min-severity=<lvl>` | Drop deep-review findings below `<lvl>` (`critical`, `high`, `medium`, `low`, `nit`) before recheck |
 | `--quiet`, `-q` | Suppress terminal output (use with `--output`) |
-| `--debug` | Print LLM tool calls, prompts, and responses to stderr |
+| `--debug` | Print LLM tool calls, prompts, and responses to stderr (`PRR_DEBUG_VERBOSE=1` for full prompts) |
 
-**Available categories:** `authentication`, `authorization`, `input-validation`, `data-integrity`, `cryptography`, `error-handling`, `concurrency`, `external-io`, `financial`, `configuration`, `api-design`, `resource-management`, `testing`, `test-coverage`, `correctness`, `design`, `performance`, `readability`, `cross-cutting`, `observability`, `web-security`, `malicious-code`.
+**Available categories:** `authentication`, `authorization`, `input-validation`, `data-integrity`, `cryptography`, `error-handling`, `concurrency`, `external-io`, `financial`, `configuration`, `api-design`, `resource-management`, `testing`, `test-coverage`, `correctness`, `design`, `performance`, `readability`, `cross-cutting`, `observability`, `web-security`, `malicious-code`, `ai-slop`.
 
 **Cache invalidation.** The deep-review and recheck cache keys hash the prompts, the runtime model, and (when `--bug-priors` is enabled) the bug-priors content. Prompt edits and new fix-shaped commits automatically invalidate stale entries on the next run; no manual cache flush needed.
 
@@ -165,13 +273,19 @@ prr audit --focus=security,correctness --audit-recent=30
 
 **Pipe to external tools** — Send findings to external processes (linters, ticket systems, Slack bots) configured in your config file. Pipe targets receive structured JSON, markdown, or plain text via stdin.
 
-**Review workflow** — Track file review status, navigate between unreviewed files, submit your review to GitHub with approve/comment/request-changes verdicts.
+**Review workflow** — Track file review status, navigate between unreviewed files, and submit the AI's summary to GitHub as your review with its approve/comment/request-changes verdict (`Ctrl+S`).
 
 **Inline comments** — Position cursor on any diff line and press `c` to leave a review comment directly on the PR.
 
 **Chat** — Ask follow-up questions about any file or the PR as a whole. The AI has access to the full codebase via tools.
 
-**Model switching** — Press `m` to switch between models on the fly. Choice is persisted to config.
+**Fix with OpenCode** — Press `f` on a finding to have [opencode](https://opencode.ai) fix it in the background. Running fixes show in the AI panel's Tasks tab. Needs the `opencode` CLI.
+
+**Git blame** — Press `b` in the diff to show who last touched each line.
+
+**Model switching** — Press `m` to switch the strong and fast models on the fly. Choice is persisted to config.
+
+**Themes** — Press `T` to pick a theme, previewed live and persisted to config.
 
 **Smart caching** — Per-file review findings are cached. Re-running a review only re-analyzes changed files. Stale reviews are detected and flagged.
 
@@ -188,17 +302,21 @@ prr audit --focus=security,correctness --audit-recent=30
 | `Ctrl+B` | Toggle file panel |
 | `a` | AI review (file or full PR) |
 | `A` | Force re-review (ignore cache) |
+| `Ctrl+S` | Submit the review (AI verdict and summary) to GitHub |
 | `m` | Switch model |
+| `T` | Switch theme |
 | `?` | Help |
-| `q` | Quit |
+| `q` / `Ctrl+C` | Quit (`q` not in the AI panel) |
+
+`a`, `A`, `m` and `T` work outside the AI panel.
 
 ### File List
 
 | Key | Action |
 |-----|--------|
 | `j` / `k` | Navigate files |
-| `Enter` | Select file |
-| `l` / `h` | Expand / collapse directory |
+| `Enter` | Open file in the diff / expand directory |
+| `l` / `h` | Expand directory / go to parent |
 | `Space` | Toggle reviewed status |
 | `r` | Hide/show reviewed files |
 | `n` / `p` | Next / previous unreviewed |
@@ -211,33 +329,53 @@ prr audit --focus=security,correctness --audit-recent=30
 | `j` / `k` | Move cursor |
 | `G` / `g` | Jump to bottom / top |
 | `Ctrl+D` / `Ctrl+U` | Half-page down / up |
+| `PgDn` / `PgUp` | Page down / up |
 | `+` / `-` | More / less context lines |
 | `Space` | Toggle reviewed status |
 | `n` / `p` | Next / previous unreviewed |
-| `c` | Comment on line |
+| `c` | Comment on line (`Ctrl+S` posts, `Esc` cancels) |
 | `F` | Toggle inline findings |
+| `b` | Toggle git blame |
+| `Esc` | Back to the review panel (after jumping to a finding) |
 
-### Review Panel
+In the Actions view: `j` / `k` move, `Enter` expands a run, `r` refreshes.
+
+### AI Panel
+
+The AI panel has Review, Tasks and Chat tabs. `]` / `[` cycle them once there is a review or a task; on the Chat tab they cycle while the input is empty and are typed as text once you have started a message. Sending a chat message switches to Chat. `PgDn` / `PgUp` scroll.
+
+**Review tab**
 
 | Key | Action |
 |-----|--------|
 | `j` / `k` | Navigate findings |
+| `l` / `h` | Expand / collapse finding |
 | `Enter` | Jump to finding in diff |
+| `Space` | Toggle finding resolved |
 | `c` | Post finding as line comment |
 | `C` | Submit all findings as GitHub Review |
 | `g` | Post finding as PR comment |
+| `f` | Fix with OpenCode |
 | `\|` | Pipe finding to first configured target |
 | `x` | Open action menu (all publish/pipe options) |
-| `Tab` | Switch to Chat tab |
-| `Ctrl+S` | Submit review to GitHub |
 
-### Chat Panel
+**Tasks tab**
+
+| Key | Action |
+|-----|--------|
+| `j` / `k` | Navigate tasks |
+| `Enter` | Show task output in the diff pane |
+| `d` | Cancel running task |
+| `x` | Remove finished task |
+
+**Chat tab**
 
 | Key | Action |
 |-----|--------|
 | `Enter` | Send message |
+| `Esc` | Stop the answer being streamed |
 | `Ctrl+K` | Clear chat history |
-| `Tab` | Switch to Review tab |
+| `]` / `[` | Next / previous tab (when the input is empty) |
 
 ## Custom Instructions
 
@@ -258,25 +396,20 @@ Example:
 
 ## Model Configuration
 
-Model parameters are in `~/.config/prr/models.json`:
+Per-model tuning is built in. To override it, create `~/.config/prr/models.json` (prr never creates it); an entry replaces the built-in one for that model ID:
 
 ```json
 {
-  "gemini-2.5-flash": {
+  "gemini-3.1-pro-preview": {
     "max_output_tokens": 65536,
-    "temperature": 0.2,
-    "thinking_budget": 8192
+    "temperature": 0.1,
+    "thinking_budget": { "review": 32768, "chat": 2048, "fast": 1024 },
+    "aoi_context_lines": 10
   }
 }
 ```
 
-Available models (switchable with `m`):
-
-| Model | Thinking |
-|-------|----------|
-| `gemini-3.1-pro-preview` | Yes (16K budget) |
-| `gemini-3.1-flash-lite` | Yes (8K budget) |
-| `gemini-2.5-flash` | Yes (8K budget) |
+`thinking_budget` is per use: `review` (deep review, recheck, synthesis), `chat`, and `fast` (discovery, AOI pre-scan); `0` disables thinking. `aoi_context_lines` is the diff context the AOI pre-scan sees (default 3). The models you can pick are listed under [Providers](#providers).
 
 ## Pipe Targets
 
@@ -284,9 +417,6 @@ Configure external processes to receive findings via stdin. Add a `pipes` array 
 
 ```json
 {
-  "provider": "gemini",
-  "api_key": "...",
-  "model": "gemini-2.5-pro",
   "pipes": [
     {
       "name": "Create JIRA ticket",
@@ -324,7 +454,7 @@ Excluded files still appear in the file tree (dimmed with a tag) but aren't sent
 
 ## State
 
-Review state is stored per-PR at `.git/pr-tui/<pr_number>.json`. This includes review status per file, cached AI findings, and chat history. State is local to your clone and not committed.
+Review state lives in the repository's git directory, under `pr-tui/`: per PR at `.git/pr-tui/<pr_number>.json` in a normal clone. This includes review status per file, cached AI findings, and chat history. Each finished review and audit also saves a JSON snapshot under `pr-tui/reviews/` and `pr-tui/audits/` there. In a linked worktree (`git worktree add`) the git directory is that worktree's own (`git rev-parse --git-dir`, under `.git/worktrees/`), so state is not shared between worktrees and is removed with the worktree. State is never committed.
 
 ## Troubleshooting
 
@@ -368,7 +498,7 @@ The dump shows which goroutine is doing what. The ones to look at:
   receiving from the model.
 - A goroutine in `http2ClientConn.roundTrip` with no body read going
   means we sent the request and never got a response — likely an
-  upstream silent hang. The provider's `ResponseHeaderTimeout` (90s
+  upstream silent hang. For Gemini, `ResponseHeaderTimeout` (20s
   default) should turn this into a fast retry.
 - Multiple goroutines parked in `sync.WaitGroup.Wait` are the
   orchestration layer waiting on those workers above.
@@ -393,7 +523,7 @@ depends on which.
    the failure).
 2. The most recent `~/.cache/prr/goroutines-*.txt` if the run hung.
 3. The exact command you ran (`prr 42 --no-cache`, etc.).
-4. Your model selection (`gemini-2.5-pro`, etc.) — visible in the
+4. Your model selection (`claude-code/claude-opus-5-5`, etc.) — visible in the
    first lines of debug.log.
 
 That set is enough to reconstruct what happened without needing your
@@ -404,6 +534,67 @@ repo content.
 Ideas we want to build but haven't yet.
 
 - **Incremental re-review on push.** When a branch that's already been reviewed gets a new commit, prr re-uses the prior run's findings: marks which ones the new commit resolved, which still stand, and only spends model time on what actually changed plus any newly introduced issues. Needs per-branch finding persistence and stable IDs that survive line shifts.
+
+## Releases (maintainers)
+
+Every merge to `master` that changes more than docs is released automatically by
+`.github/workflows/release.yml`. After the tests (`ci.yml`), three jobs run, each on its own
+runner:
+
+- **build** numbers the release, builds static `prr-linux-amd64` and `prr-linux-arm64` with
+  the version built in (Go from `go.mod`'s `toolchain` line) and writes `SHA256SUMS`. It has
+  no secrets.
+- **sign** is the only job that gets the signing key. It never sees the Go toolchain or the
+  binaries: it takes `SHA256SUMS` alone and signs it (`SHA256SUMS.sig`,
+  `.github/sign-release.sh`).
+- **publish** checks the binaries against the signed `SHA256SUMS` and the signature against
+  `release-key.pub`, attests the build's provenance and publishes GitHub release
+  `v<VERSION>.<n>`. It has the write token but not the key.
+
+`VERSION` holds MAJOR.MINOR (`1.16`), and each release takes the next patch number. To
+start `v1.17.0`, raise `VERSION` in a PR.
+
+The site (`site/`: the page and `install.sh`) is published to GitHub Pages by
+`.github/workflows/pages.yml` when a push to `master` changes it. Once: Settings → Pages →
+Source: **GitHub Actions**.
+
+### The release key
+
+Releases are signed with an Ed25519 key. Its public half is
+`internal/update/release-key.pub`, built into prr. Its private half exists only as the
+secret `RELEASE_SIGNING_KEY` of the repository's `release` environment, which only `master`
+may use, and which only the `sign` job reads. Workflows on other branches, PRs included,
+never see it. Each signature is checked against `release-key.pub` before the release is
+published.
+
+Set it up once, on your own machine:
+
+1. `openssl genpkey -algorithm ed25519 -out prr-release.pem && chmod 600 prr-release.pem`
+2. `openssl pkey -in prr-release.pem -pubout` prints the public key: it goes into
+   `internal/update/release-key.pub`, in a PR.
+3. On GitHub, go to Settings → Environments → **New environment** `release`. Under
+   **Deployment branches and tags**, choose **Selected branches and tags** and add `master`.
+   Under **Environment secrets**, add `RELEASE_SIGNING_KEY` with the whole contents of
+   `prr-release.pem`. It must be an environment secret, not a repository secret: workflows
+   on any branch can read repository secrets.
+4. Keep `prr-release.pem` in your password manager, then delete the file.
+
+`release-key.pub` may hold several keys: prr and the installer accept a release signed by
+any of them.
+
+**Planned rotation** (the old key is still safe): make a new key and add its public half to
+`release-key.pub` next to the old one, while releases are still signed with the old key.
+Once that release has been out long enough for users to `prr update` to it, swap the secret
+for the new key. Later, remove the old public key. Copies of prr that skipped the two-key
+releases trust only the old key and refuse the new signatures: reinstall those
+([Install](#install)).
+
+**Lost or leaked key**: do not keep the old key trusted. Make a new one, replace the old
+public key in `release-key.pub` with the new one (remove the old one: a leaked key left
+there would still be accepted), swap the secret, and cut a release. Then tell users that
+every prr installed before that release must be reinstalled with the installer or by hand
+([Install](#install)): `prr update` refuses the new signature, and the key built into those
+copies would still accept a release signed with the leaked one.
 
 ## License
 

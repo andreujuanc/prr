@@ -171,7 +171,7 @@ echo "$GEMINI_ENTRIES"
 echo ""
 
 # Replace ONLY the Gemini section in known_models.go. Non-Gemini providers
-# (Anthropic, OpenAI, GitHub Copilot, Claude Code) are preserved verbatim
+# (OpenAI, GitHub Copilot, Claude Code, OpenCode) are preserved verbatim
 # from the existing file.
 python3 -c "
 import re, sys

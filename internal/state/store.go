@@ -13,15 +13,19 @@ import (
 	"github.com/andreujuanc/prr/internal/git"
 )
 
-// stateDirRel is the path under the repository root where prr stores
-// per-PR state. We deliberately put it under .git/ so it inherits git's
-// "not tracked" status and lives alongside other tool data.
-const stateDirRel = ".git/pr-tui"
+// stateSubdir is the directory inside the git dir where prr stores
+// per-PR state. We deliberately put it under the git dir so it inherits
+// git's "not tracked" status and lives alongside other tool data.
+const stateSubdir = "pr-tui"
 
-// repoRootFn is the function used to discover the git repository root.
+// stateDirRel is the cwd-relative fallback (and legacy) state path.
+const stateDirRel = ".git/" + stateSubdir
+
+// gitDirFn is the function used to discover the repository's git dir.
 // Tests override this to point at a temp dir; production uses
-// git.RepoRoot which shells out to `git rev-parse --show-toplevel`.
-var repoRootFn = git.RepoRoot
+// git.GitDir, which also resolves correctly inside a linked worktree
+// (where <root>/.git is a file, not a directory).
+var gitDirFn = func() (string, error) { return git.GitDir("") }
 
 var validStateKey = regexp.MustCompile(`^[\w-]+$`)
 
@@ -46,14 +50,14 @@ var saveMu sync.Mutex
 // locations — and a cached review created from one cwd would be
 // invisible from another, silently appearing as "no review yet."
 func stateDir() string {
-	root, err := repoRootFn()
-	if err != nil || root == "" {
+	gitDir, err := gitDirFn()
+	if err != nil || gitDir == "" {
 		// Soft fallback: use cwd-relative path. The git-repo guard at
 		// prr startup means this branch is reached only in odd cases
 		// (e.g. audit snapshot helpers invoked from tests).
 		return stateDirRel
 	}
-	return filepath.Join(root, stateDirRel)
+	return filepath.Join(gitDir, stateSubdir)
 }
 
 // getStateFilePath returns the path to the state file for a given key.

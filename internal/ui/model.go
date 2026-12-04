@@ -431,6 +431,11 @@ type Model struct {
 	actionsPolling  bool                      // true when auto-polling active runs
 	actionsExpanded map[int][]git.WorkflowJob // runID -> expanded jobs (nil = collapsed)
 	actionsCursor   int                       // cursor position in actions view
+
+	// Newer release notice (update.go): updateCheck is nil when prr does
+	// not check (a dev build, $PRR_UPDATE_CHECK=off).
+	updateCheck     func(context.Context) (string, error)
+	updateAvailable string // newer release tag, "" none
 }
 
 // ── Constructor ─────────────────────────────────────────────────────────
@@ -530,6 +535,7 @@ func NewModel(prNumber string, aiClient ai.Client, aoiClient ai.Client, parallel
 		showInlineFindings: true,
 		useChroma:          useChroma,
 		blameCache:         make(map[string]map[int]git.BlameLine),
+		updateCheck:        newUpdateCheck(),
 	}
 
 	// PR picker mode: no PR number given — show modal instead of loading
@@ -560,11 +566,11 @@ func resolveRepoRoot() string {
 func (m Model) Init() tea.Cmd {
 	if m.prNumber == "" {
 		// PR picker mode — fetch list of open PRs
-		return tea.Batch(m.spinner.Tick, fetchPRList())
+		return tea.Batch(m.spinner.Tick, fetchPRList(), m.updateCheckCmd())
 	}
 	return tea.Batch(textarea.Blink, m.spinner.Tick, fetchPR(m.prNumber), tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg {
 		return logoTickMsg{}
-	}))
+	}), m.updateCheckCmd())
 }
 
 // ── Async commands ──────────────────────────────────────────────────────
@@ -817,6 +823,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, cmd
 		}
+		return m, nil
+
+	case updateCheckMsg:
+		m.updateAvailable = msg.version
 		return m, nil
 
 	case logoTickMsg:
@@ -2046,6 +2056,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, cmd)
 			}
 			cmds = append(cmds, m.syncLayoutWithRerender())
+			// Consumed: the focused pane must not also act on it (the
+			// chat textarea would move its cursor back a character).
+			return m, tea.Batch(cmds...)
 		case "?":
 			if m.focusedPane != PaneChat || m.aiPanelTab != tabChat {
 				m.showHelp = !m.showHelp
@@ -2284,7 +2297,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.diffViewport.ScrollDown(m.diffViewport.Height())
 				m.clampDiffCursor()
 				return m, nil
-			case "pgup", "ctrl+b":
+			case "pgup":
 				m.diffViewport.ScrollUp(m.diffViewport.Height())
 				m.clampDiffCursor()
 				return m, nil
@@ -2482,26 +2495,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, cmd)
 			case "ctrl+k":
 				m.clearChat()
-			case "]":
-				// Cycle forward between Review, Tasks, and Chat sub-tabs
-				// (only when not typing in the chat input)
-				if m.aiPanelTab == tabChat && !m.aiStreaming {
+			case "]", "[":
+				// Cycle between Review, Tasks, and Chat sub-tabs. On the
+				// Chat tab the brackets cycle only while the input is
+				// empty; once a message is being typed they are text, so
+				// "[" / "]" can still appear in a chat message.
+				canCycle := m.hasReview() || len(m.tasks) > 0
+				typing := m.aiPanelTab == tabChat && !m.aiStreaming &&
+					(m.chatInput.Value() != "" || !canCycle)
+				if typing {
 					m.chatInput, cmd = m.chatInput.Update(msg)
 					cmds = append(cmds, cmd)
-				} else if m.hasReview() || len(m.tasks) > 0 {
-					maxTab := tabChat // Review(0), Tasks(1), Chat(2)
-					m.aiPanelTab = (m.aiPanelTab + 1) % (maxTab + 1)
-					m.syncLayout()
-					cmds = append(cmds, m.renderActiveAIView())
-				}
-			case "[":
-				// Cycle backward between Review, Tasks, and Chat sub-tabs
-				if m.aiPanelTab == tabChat && !m.aiStreaming {
-					m.chatInput, cmd = m.chatInput.Update(msg)
-					cmds = append(cmds, cmd)
-				} else if m.hasReview() || len(m.tasks) > 0 {
-					maxTab := tabChat
-					m.aiPanelTab = (m.aiPanelTab - 1 + maxTab + 1) % (maxTab + 1)
+				} else if canCycle {
+					dir := 1
+					if km.String() == "[" {
+						dir = -1
+					}
+					numTabs := tabChat + 1 // Review(0), Tasks(1), Chat(2)
+					m.aiPanelTab = (m.aiPanelTab + dir + numTabs) % numTabs
 					m.syncLayout()
 					cmds = append(cmds, m.renderActiveAIView())
 				}
@@ -5281,6 +5292,9 @@ func (m Model) viewHeader() string {
 
 	// Calculate how much room we have for the PR title
 	var rightParts []string
+	if notice := m.updateNotice(); notice != "" {
+		rightParts = append(rightParts, notice)
+	}
 	if reviewBadge != "" {
 		rightParts = append(rightParts, reviewBadge)
 	}
@@ -5295,9 +5309,14 @@ func (m Model) viewHeader() string {
 	if m.pr != nil && maxTitleW > 4 {
 		t := m.pr.Title
 		titleRunes := []rune(t)
-		if len(titleRunes) > maxTitleW-3 { // -3 for " · " prefix
-			titleRunes = titleRunes[:maxTitleW-6]
-			t = string(titleRunes) + "..."
+		if room := maxTitleW - 3; len(titleRunes) > room { // -3 for " · " prefix
+			// Ellipsize only when there's room for it; otherwise
+			// hard-cut (room >= 2 here since maxTitleW > 4).
+			if room > 3 {
+				t = string(titleRunes[:room-3]) + "..."
+			} else {
+				t = string(titleRunes[:room])
+			}
 		}
 		prTitle = styleTextSecondary.Render(fmt.Sprintf(" · %s", t))
 	}

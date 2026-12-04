@@ -6,7 +6,7 @@ import "fmt"
 type KnownModel struct {
 	ID       string // API model ID (e.g. "gemini-3.1-flash-lite")
 	Label    string // Human-friendly display label
-	Provider string // "gemini", "anthropic", "openai"
+	Provider string // one of KnownProviders(), e.g. "gemini", "openai", "claude-code"
 	Thinking bool   // Whether the model supports thinking/reasoning
 	AOI      bool   // Whether this model is suitable for AOI pre-scanning (cheap/fast)
 	Review   bool   // Whether this model is suitable for deep review
@@ -36,18 +36,6 @@ var knownModels = []KnownModel{
 		InputPricePer1M: 1.50, OutputPricePer1M: 9.00, Speed: "medium"},
 	{ID: "gemini-3.1-flash-lite", Label: "Gemini 3.1 Flash Lite", Provider: "gemini", Thinking: true, Review: true, AOI: true,
 		InputPricePer1M: 0.25, OutputPricePer1M: 1.50, Speed: "fast"},
-
-	// ── Anthropic (direct API) ─────────────────────────────────────────
-	{ID: "claude-opus-5", Label: "Claude Opus 5", Provider: "anthropic", Thinking: true, Review: true, AOI: true,
-		InputPricePer1M: 5.00, OutputPricePer1M: 25.00, Speed: "slow"},
-	{ID: "claude-sonnet-5", Label: "Claude Sonnet 5", Provider: "anthropic", Thinking: true, Review: true, AOI: true,
-		InputPricePer1M: 2.00, OutputPricePer1M: 10.00, Speed: "medium"},
-	{ID: "claude-opus-4-8", Label: "Claude Opus 4.8", Provider: "anthropic", Thinking: true, Review: true, AOI: true,
-		InputPricePer1M: 5.00, OutputPricePer1M: 25.00, Speed: "slow"},
-	{ID: "claude-sonnet-4-6", Label: "Claude Sonnet 4.6", Provider: "anthropic", Thinking: true, Review: true, AOI: true,
-		InputPricePer1M: 3.00, OutputPricePer1M: 15.00, Speed: "medium"},
-	{ID: "claude-haiku-4-5", Label: "Claude Haiku 4.5", Provider: "anthropic", Thinking: true, AOI: true,
-		InputPricePer1M: 1.00, OutputPricePer1M: 5.00, Speed: "fast"},
 
 	// ── OpenAI (direct API) ────────────────────────────────────────────
 	{ID: "gpt-5.5", Label: "GPT-5.5", Provider: "openai", Thinking: true, Review: true,
@@ -82,29 +70,26 @@ var knownModels = []KnownModel{
 		InputPricePer1M: 0, OutputPricePer1M: 0, Speed: "fast"},
 
 	// ── Claude Code (local CLI; auth handled by Claude Code itself) ────
-	// IDs are the CLI's alias form (no date suffix). Full IDs look like
-	// "claude-haiku-4-5-20251001"; the CLI resolves aliases at request
-	// time. If a future CLI release tightens model-ID resolution, prr
-	// requests will fail and these entries need to be updated to the
-	// full date-stamped form.
+	// Current Claude 5 family, most capable first. IDs are passed
+	// verbatim to `claude -p --model <id>`; they are complete as-is (no
+	// date suffix).
 	//
 	// Pricing here is *shadow* pricing — the user pays a flat Claude
 	// subscription, not per token, but for cross-model comparison the
 	// per-token rate from Anthropic's direct API is the fair number
 	// (same compute, same model). Treat the reported cost as
 	// "API-equivalent cost" — what this run would cost if billed at
-	// public Anthropic rates. Keep these in sync with the anthropic/
-	// entries above.
-	{ID: "claude-opus-5", Label: "Claude Opus 5 (Claude Code)", Provider: "claude-code", Thinking: true, Review: true, AOI: true,
-		InputPricePer1M: 5.00, OutputPricePer1M: 25.00, Speed: "slow"},
-	{ID: "claude-sonnet-5", Label: "Claude Sonnet 5 (Claude Code)", Provider: "claude-code", Thinking: true, Review: true, AOI: true,
+	// public Anthropic rates. Haiku 5.5's rate is for prompts up to
+	// 100K tokens ($0.50/$2.50 beyond), which this single-rate field
+	// does not model.
+	{ID: "claude-fable-5-2", Label: "Claude Fable 5.2 (Claude Code)", Provider: "claude-code", Thinking: true, Review: true, AOI: true,
+		InputPricePer1M: 8.00, OutputPricePer1M: 40.00, Speed: "slow"},
+	{ID: "claude-opus-5-5", Label: "Claude Opus 5.5 (Claude Code)", Provider: "claude-code", Thinking: true, Review: true, AOI: true,
+		InputPricePer1M: 4.00, OutputPricePer1M: 20.00, Speed: "slow"},
+	{ID: "claude-sonnet-5-5", Label: "Claude Sonnet 5.5 (Claude Code)", Provider: "claude-code", Thinking: true, Review: true, AOI: true,
 		InputPricePer1M: 2.00, OutputPricePer1M: 10.00, Speed: "medium"},
-	{ID: "claude-opus-4-8", Label: "Claude Opus 4.8 (Claude Code)", Provider: "claude-code", Thinking: true, Review: true, AOI: true,
-		InputPricePer1M: 5.00, OutputPricePer1M: 25.00, Speed: "slow"},
-	{ID: "claude-sonnet-4-6", Label: "Claude Sonnet 4.6 (Claude Code)", Provider: "claude-code", Thinking: true, Review: true, AOI: true,
-		InputPricePer1M: 3.00, OutputPricePer1M: 15.00, Speed: "medium"},
-	{ID: "claude-haiku-4-5", Label: "Claude Haiku 4.5 (Claude Code)", Provider: "claude-code", Thinking: true, AOI: true,
-		InputPricePer1M: 1.00, OutputPricePer1M: 5.00, Speed: "fast"},
+	{ID: "claude-haiku-5-5", Label: "Claude Haiku 5.5 (Claude Code)", Provider: "claude-code", Thinking: true, AOI: true,
+		InputPricePer1M: 0.10, OutputPricePer1M: 0.50, Speed: "fast"},
 
 	// ── OpenCode (local CLI; auth managed by `opencode providers`) ─────
 	// Model IDs include a sub-provider slash (e.g. "github-copilot/

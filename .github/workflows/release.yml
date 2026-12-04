@@ -1,56 +1,237 @@
+# Every merge to master is a release: tests (ci.yml), then static binaries
+# for linux/amd64 and linux/arm64, SHA256SUMS, its signature SHA256SUMS.sig
+# and a build provenance attestation, published as GitHub release
+# v<VERSION>.<n> (see .github/next-version.sh). `prr update` installs a
+# release only when SHA256SUMS.sig checks out with the public key built
+# into prr (internal/update/release-key.pub).
+#
+# Three jobs, each on its own fresh runner, so that the signing key never
+# shares a machine with the Go toolchain, the module dependencies or the
+# binaries built from them:
+#   build    numbers the release, sets up Go, builds, runs the amd64
+#            binary once (--version) and writes SHA256SUMS. No secrets;
+#            read-only token.
+#   sign     the only job in the "release" environment, whose secret
+#            RELEASE_SIGNING_KEY only master may deploy to (README). It
+#            checks out two files (sign-release.sh, release-key.pub),
+#            downloads SHA256SUMS alone (no binaries) and signs it with
+#            openssl. It runs no code from the build and no action but
+#            GitHub's own, pinned by commit.
+#   publish  checks the binaries against the signed SHA256SUMS and the
+#            signature against release-key.pub, attests the binaries'
+#            provenance and publishes the release. Write token, no key.
 name: Release
 
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - "**.md"
+      - docs/**
+      - LICENSE
+      - site/**
+      - .github/workflows/pages.yml
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
+
+# One release at a time (each numbers itself from the tags before it);
+# merges that land meanwhile are released together by the next run.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  release-please:
-    runs-on: ubuntu-latest
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-    steps:
-      - uses: googleapis/release-please-action@v5
-        id: release
-        with:
-          release-type: go
-
-  goreleaser:
-    needs: release-please
-    if: ${{ needs.release-please.outputs.release_created }}
-    runs-on: ubuntu-latest
+  test:
+    uses: ./.github/workflows/ci.yml
     permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
+      contents: read
 
-      - uses: actions/setup-go@v7
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      prev: ${{ steps.version.outputs.prev }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the tags, to number the release
+          persist-credentials: false
+      # Before anything else runs here: the one place the release is
+      # numbered; sign and publish take it from this job's outputs.
+      - name: Version
+        id: version
+        run: |
+          tag=$(.github/next-version.sh)
+          prev=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+          if [ -z "$tag" ] || [ -z "$prev" ]; then
+            echo "could not number the release (tag '$tag', previous '$prev')"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prev=$prev" >> "$GITHUB_OUTPUT"
+      # go.mod's toolchain line picks the Go release (setup-go honours it).
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-
-      - name: Install git-delta
-        # goreleaser's before hook runs `go test ./...`, and the
-        # internal/git styled-diff tests shell out to `delta`. Keep
-        # this pinned to the same version ci.yml uses.
+          cache: false # a release builds from nothing cached
+      - name: Build
         env:
-          DELTA_VERSION: "0.19.2"
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          ARCH=$(dpkg --print-architecture)
-          curl -Lsf -o /tmp/git-delta.deb \
-            "https://github.com/dandavison/delta/releases/download/${DELTA_VERSION}/git-delta_${DELTA_VERSION}_${ARCH}.deb"
-          sudo dpkg -i /tmp/git-delta.deb
-          rm -f /tmp/git-delta.deb
-
-      - uses: goreleaser/goreleaser-action@v7
+          mkdir dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -buildmode=exe -trimpath \
+              -ldflags="-s -w -X github.com/andreujuanc/prr/internal/version.Version=$TAG" \
+              -o "dist/prr-linux-$arch" ./cmd/prr
+          done
+          got=$(dist/prr-linux-amd64 --version)
+          if [ "$got" != "prr $TAG" ]; then
+            echo "dist/prr-linux-amd64 --version printed '$got', not 'prr $TAG'"; exit 1
+          fi
+          (cd dist && sha256sum prr-linux-* > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          version: "~> v2"
-          args: release --clean
+          name: binaries
+          path: dist/prr-linux-*
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sha256sums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    # Holds the secret RELEASE_SIGNING_KEY. Its deployment branch rule
+    # admits master only: no other branch's workflow gets the key.
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/sign-release.sh
+            /internal/update/release-key.pub
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sha256sums
+          path: signed
+      # Sign only what a release is made of: a well-formed tag and one
+      # SHA-256 for each of the two binaries, nothing else.
+      - name: Check what is signed
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if ! [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "'$TAG' is not a release tag"; exit 1
+          fi
+          cat signed/SHA256SUMS
+          if grep -Evx '[0-9a-f]{64}  prr-linux-(amd64|arm64)' signed/SHA256SUMS; then
+            echo "SHA256SUMS has lines other than the binaries' checksums (above)"; exit 1
+          fi
+          if [ "$(cut -d ' ' -f 3 signed/SHA256SUMS | LC_ALL=C sort | tr '\n' ' ')" != "prr-linux-amd64 prr-linux-arm64 " ]; then
+            echo "SHA256SUMS must list prr-linux-amd64 and prr-linux-arm64 once each"; exit 1
+          fi
+      - name: Sign
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$RELEASE_SIGNING_KEY" ]; then
+            echo "no RELEASE_SIGNING_KEY in the release environment (README)"; exit 1
+          fi
+          key="$RUNNER_TEMP/release-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")
+          .github/sign-release.sh "$key" "$TAG" signed/SHA256SUMS signed/SHA256SUMS.sig internal/update/release-key.pub
+      # SHA256SUMS goes with its signature: publish uploads these very bytes.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: |
+            signed/SHA256SUMS
+            signed/SHA256SUMS.sig
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [build, sign]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the tag and the release
+      id-token: write # sign the binaries' attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/sign-release.sh
+            /internal/update/release-key.pub
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: dist
+      # What goes up is what was signed: the binaries match the signed
+      # SHA256SUMS, and its signature checks out with release-key.pub.
+      - name: Verify
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          got=$(cd dist && LC_ALL=C ls | tr '\n' ' ')
+          if [ "$got" != "SHA256SUMS SHA256SUMS.sig prr-linux-amd64 prr-linux-arm64 " ]; then
+            echo "dist/ holds '$got', not the binaries, SHA256SUMS and SHA256SUMS.sig"; exit 1
+          fi
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+          .github/sign-release.sh --verify "$TAG" dist/SHA256SUMS dist/SHA256SUMS.sig internal/update/release-key.pub
+      # Not what prr checks (that is the signature), but anyone can check
+      # it with `gh attestation verify`.
+      - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: dist/prr-linux-*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          PREV: ${{ needs.build.outputs.prev }}
+        run: |
+          notes="Install: \`curl -fsSL https://andreujuanc.github.io/prr/install.sh | sh\` — update: \`prr update\`."
+          set -- --target "$GITHUB_SHA" --title "$TAG" --generate-notes --notes "$notes"
+          if [ -n "$PREV" ]; then set -- "$@" --notes-start-tag "$PREV"; fi
+
+          # A draft until every asset is up: no one sees a half-made release.
+          # A run that failed midway leaves its draft behind: start over
+          # (never touching a published release).
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
+            gh release delete "$TAG" --yes
+          fi
+          gh release create "$TAG" --draft "$@"
+          # An upload whose answer was lost succeeded anyway: retrying it
+          # must replace the asset (--clobber), not fail on its name.
+          for f in dist/*; do
+            n=0
+            until gh release upload "$TAG" "$f" --clobber; do
+              n=$((n + 1))
+              if [ "$n" -ge 3 ]; then echo "upload $f failed $n times"; exit 1; fi
+              sleep 10
+            done
+          done
+          gh release edit "$TAG" --draft=false --latest

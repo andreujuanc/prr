@@ -1,0 +1,10 @@
+# The release key: the PEM public keys prr accepts release signatures from
+# (see keys.go). Each release's SHA256SUMS.sig is an Ed25519 signature of
+# "prr release <tag>\n" followed by SHA256SUMS; prr update installs a
+# release only when it checks out with a key in this file. Keys are
+# `openssl pkey -in prr-release.pem -pubout` output; other text is ignored.
+# To rotate, add the new key below this one, then drop the old one a few
+# releases later.
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAL585JJbo8lVuUHapv1GybA9E9yWjGsyEBhIf6ay3au8=
+-----END PUBLIC KEY-----

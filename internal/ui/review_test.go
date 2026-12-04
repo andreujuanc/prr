@@ -316,8 +316,13 @@ func TestParseBatchResult_Empty(t *testing.T) {
 }
 
 // --- persistBatchFindings + isBatchCached tests ---
+//
+// persistBatchFindings calls state.Save, which writes to <gitdir>/pr-tui/
+// of the repo containing the cwd. Each test chdirs into a tempdir outside
+// any repo so the save lands there instead of the developer's checkout.
 
 func TestPersistBatchFindings_AllFilesCached(t *testing.T) {
+	t.Chdir(t.TempDir())
 	rs := state.NewState("1")
 	rs.Files["a.go"] = &state.FileState{Status: state.StatusUnreviewed, DiffHash: "h1"}
 	rs.Files["b.go"] = &state.FileState{Status: state.StatusUnreviewed, DiffHash: "h2"}
@@ -348,6 +353,7 @@ func TestPersistBatchFindings_AllFilesCached(t *testing.T) {
 }
 
 func TestPersistBatchFindings_EmptyPurposeDefaulted(t *testing.T) {
+	t.Chdir(t.TempDir())
 	rs := state.NewState("1")
 	rs.Files["x.go"] = &state.FileState{Status: state.StatusUnreviewed, DiffHash: "h1"}
 
@@ -366,6 +372,7 @@ func TestPersistBatchFindings_EmptyPurposeDefaulted(t *testing.T) {
 }
 
 func TestPersistBatchFindings_AIOmitsFile(t *testing.T) {
+	t.Chdir(t.TempDir())
 	rs := state.NewState("1")
 	rs.Files["a.go"] = &state.FileState{Status: state.StatusUnreviewed, DiffHash: "h1"}
 	rs.Files["b.go"] = &state.FileState{Status: state.StatusUnreviewed, DiffHash: "h2"}
@@ -391,6 +398,7 @@ func TestPersistBatchFindings_AIOmitsFile(t *testing.T) {
 }
 
 func TestPersistBatchFindings_UnparseableFallback(t *testing.T) {
+	t.Chdir(t.TempDir())
 	rs := state.NewState("1")
 	rs.Files["a.go"] = &state.FileState{Status: state.StatusUnreviewed, DiffHash: "h1"}
 	rs.Files["b.go"] = &state.FileState{Status: state.StatusUnreviewed, DiffHash: "h2"}

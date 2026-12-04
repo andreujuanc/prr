@@ -164,6 +164,10 @@ func newTestModel(t *testing.T) Model {
 	// snapshots leaked by sibling tests). t.Chdir auto-restores cwd
 	// when the test ends.
 	t.Chdir(t.TempDir())
+	// Likewise keep the user's ~/.config/prr (read by the model picker,
+	// written by model/theme selection) and ~/.local/state out of it.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", "")
 	m := NewModel("999", nil, nil, 1, 3, false)
 
 	// Simulate PRFetchedMsg
@@ -1045,6 +1049,95 @@ func TestPanelToggle_CtrlB_FilePanel(t *testing.T) {
 	}
 }
 
+// Ctrl+B is the global file-panel toggle. It used to also hit the diff
+// pane's "page up" binding, so hiding the panel while reading a diff
+// also jumped the diff a page back. PgUp must still page.
+func TestCtrlB_InDiffPane_TogglesPanelWithoutPaging(t *testing.T) {
+	m := newTestModel(t)
+	m.focusedPane = PaneDiff
+	m.selectedFile = "cmd/main.go"
+	m.viewMode = viewModeFile
+	var long strings.Builder
+	for range 200 {
+		long.WriteString("+line\n")
+	}
+	m.setDiffContent(long.String())
+	m.diffViewport.SetYOffset(100)
+
+	m = skey(m, "ctrl+b")
+	if m.showFilePanel {
+		t.Fatal("Ctrl+B should hide the file panel")
+	}
+	if got := m.diffViewport.YOffset(); got != 100 {
+		t.Errorf("Ctrl+B must not scroll the diff: offset %d, want 100", got)
+	}
+
+	m = updateMsg(m, tea.KeyPressMsg{Code: tea.KeyPgUp})
+	if got := m.diffViewport.YOffset(); got >= 100 {
+		t.Errorf("PgUp should still page the diff up: offset %d", got)
+	}
+}
+
+// chatTabModel returns a model focused on the AI panel's Chat tab with
+// the chat input focused, as after Tab-ing into the panel.
+func chatTabModel(t *testing.T, withReview bool) Model {
+	t.Helper()
+	m := newTestModel(t)
+	if withReview {
+		m.reviewState.Review = &state.AIReview{Summary: "done"}
+	}
+	m.showAIPanel = true
+	m.aiPanelTab = tabChat
+	m.focusedPane = PaneChat
+	m.syncFocus()
+	m.syncLayout()
+	return m
+}
+
+// `]` / `[` used to always be typed into the chat input on the Chat
+// tab, so the user could cycle into Chat but never out of it.
+func TestTabCycle_FromChatWithEmptyInput(t *testing.T) {
+	m := key(chatTabModel(t, true), ']')
+	if m.aiPanelTab != tabReview {
+		t.Errorf("] from Chat: tab %d, want Review (%d)", m.aiPanelTab, tabReview)
+	}
+	if v := m.chatInput.Value(); v != "" {
+		t.Errorf("] should not be typed when it switches tab, input %q", v)
+	}
+
+	m = key(chatTabModel(t, true), '[')
+	if m.aiPanelTab != tabTasks {
+		t.Errorf("[ from Chat: tab %d, want Tasks (%d)", m.aiPanelTab, tabTasks)
+	}
+}
+
+// Once a message is being typed, brackets are text: users must be able
+// to write e.g. "what does arr[i] do?".
+func TestTabCycle_ChatBracketsTypedWhileComposing(t *testing.T) {
+	m := chatTabModel(t, true)
+	for _, r := range "a[i]" {
+		m = key(m, r)
+	}
+	if m.aiPanelTab != tabChat {
+		t.Errorf("brackets while composing switched tab to %d", m.aiPanelTab)
+	}
+	if v := m.chatInput.Value(); v != "a[i]" {
+		t.Errorf("chat input %q, want %q", v, "a[i]")
+	}
+}
+
+// With no review and no tasks there's nothing to cycle to, so a bracket
+// on an empty input is just text.
+func TestTabCycle_ChatWithoutReviewTypesBracket(t *testing.T) {
+	m := key(chatTabModel(t, false), '[')
+	if m.aiPanelTab != tabChat {
+		t.Errorf("tab changed to %d with nothing to cycle to", m.aiPanelTab)
+	}
+	if v := m.chatInput.Value(); v != "[" {
+		t.Errorf("chat input %q, want %q", v, "[")
+	}
+}
+
 func TestPanelToggle_HidingResetsFocus(t *testing.T) {
 	m := newTestModel(t)
 	m.focusedPane = PaneChat
@@ -1453,5 +1546,28 @@ func TestFlow_ToggleReviewedThenFilterThenJump(t *testing.T) {
 	selected := m.fileTree.selectedPath()
 	if selected == path {
 		t.Error("should not jump to the reviewed file")
+	}
+}
+
+// The header gives the PR title whatever width is left after the fixed
+// parts. At exactly 5 columns left the old truncation sliced [:-1] and
+// panicked; the update notice on the right shifts which terminal width
+// hits that, so sweep every narrow width with and without it.
+func TestViewHeader_NarrowWidthsDoNotPanic(t *testing.T) {
+	for _, notice := range []string{"", "v9.9.9"} {
+		m := newTestModel(t)
+		m.pr.Title = "A fairly long pull request title that must be truncated"
+		m.updateAvailable = notice
+		for w := 0; w <= 200; w++ {
+			m.width = w
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Errorf("viewHeader panicked at width %d (notice %q): %v", w, notice, r)
+					}
+				}()
+				m.viewHeader()
+			}()
+		}
 	}
 }

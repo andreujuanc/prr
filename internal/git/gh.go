@@ -56,6 +56,23 @@ func RepoRoot() (string, error) {
 	return string(bytes.TrimSpace(stdout.Bytes())), nil
 }
 
+// GitDir returns the absolute path to the git directory of the
+// repository containing dir (the current directory when dir is "").
+// Use it instead of joining ".git" onto the repo root: in a linked
+// worktree (`git worktree add`) .git is a file pointing at
+// <main>/.git/worktrees/<name>, so "<root>/.git/..." is not a usable
+// directory there.
+func GitDir(dir string) (string, error) {
+	cmd := exec.Command("git", "rev-parse", "--absolute-git-dir")
+	cmd.Dir = dir
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git rev-parse --absolute-git-dir: %w", err)
+	}
+	return string(bytes.TrimSpace(stdout.Bytes())), nil
+}
+
 // currentRepo returns the owner and name of the current GitHub repository
 // by querying the gh CLI.
 func currentRepo() (owner, name string, err error) {

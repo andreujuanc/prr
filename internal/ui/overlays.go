@@ -467,7 +467,7 @@ func (m Model) helpSections() []helpSection {
 			bindings: []helpBinding{
 				{"Enter", "Send message"},
 				{"Ctrl+K", "Clear chat"},
-				{"[ / ]", "Switch sub-tab"},
+				{"[ / ]", "Switch sub-tab (empty input)"},
 			},
 		})
 	}

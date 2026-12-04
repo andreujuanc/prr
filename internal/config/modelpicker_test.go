@@ -13,7 +13,7 @@ func TestFormatModelLabel_Basic(t *testing.T) {
 		OutputPricePer1M: 10.00,
 		Speed:            "medium",
 	}
-	label := formatModelLabel(m, nil)
+	label := FormatModelLabel(m, nil)
 	if !strings.Contains(label, "Test Model") {
 		t.Error("expected model label")
 	}
@@ -36,7 +36,7 @@ func TestFormatModelLabel_WithThinking(t *testing.T) {
 		OutputPricePer1M: 15.00,
 		Speed:            "slow",
 	}
-	label := formatModelLabel(m, nil)
+	label := FormatModelLabel(m, nil)
 	if !strings.Contains(label, "[thinking]") {
 		t.Error("expected thinking tag")
 	}
@@ -49,7 +49,7 @@ func TestFormatAOIModelLabel_NoBenchmark(t *testing.T) {
 		OutputPricePer1M: 0.60,
 		Speed:            "fast",
 	}
-	label := formatAOIModelLabel(m, nil)
+	label := FormatAOIModelLabel(m, nil)
 	if !strings.Contains(label, "Flash") {
 		t.Error("expected model label")
 	}
@@ -73,7 +73,7 @@ func TestFormatAOIModelLabel_WithBenchmark(t *testing.T) {
 			},
 		},
 	}
-	label := formatAOIModelLabel(m, bench)
+	label := FormatAOIModelLabel(m, bench)
 	if !strings.Contains(label, "85%") {
 		t.Error("expected recall percentage")
 	}

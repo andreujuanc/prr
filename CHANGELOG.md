@@ -1,5 +1,7 @@
 # Changelog
 
+Releases from v1.16.0 on are listed on [GitHub Releases](https://github.com/andreujuanc/prr/releases) (generated notes); this file is the history up to v1.15.0.
+
 ## [1.15.0](https://github.com/andreujuanc/prr/compare/v1.14.0...v1.15.0) (2026-12-04)
 
 

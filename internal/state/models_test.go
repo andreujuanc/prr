@@ -385,9 +385,7 @@ func TestGetPRBrief_Empty(t *testing.T) {
 // internal/review proves the pipeline actually populates this field.
 func TestDeepFindings_PersistsAcrossSaveLoad(t *testing.T) {
 	root := t.TempDir()
-	prevRoot := repoRootFn
-	repoRootFn = func() (string, error) { return root, nil }
-	defer func() { repoRootFn = prevRoot }()
+	fakeRepoRoot(t, root)
 
 	s := NewState("42")
 	s.SetDeepFindings([]DeepFinding{

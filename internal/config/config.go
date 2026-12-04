@@ -37,42 +37,6 @@ func ParseModelRef(s string) (ModelRef, error) {
 	}, nil
 }
 
-// DefaultStrongModel is the default strong model reference.
-// Opus 5 via the claude-code provider — latest strong model for deep
-// review, re-review, and synthesis. claude-code is keyless (auth handled
-// by the Claude Code CLI), so a fresh install works out of the box
-// without an API key. Users who prefer the metered Anthropic API can
-// pick anthropic/claude-opus-5 via the model picker.
-//
-// Deep-review benchmark (1 rep, claude-code, at the default "medium"
-// effort): 100% recall (10/10 must-find + 3/3 nice-to-find), 0 FP, 54%
-// severity accuracy, 315s, $0.53. Matches Opus 4.8's recall and severity
-// (measured at xhigh: 100%, 54%, 631s, $1.02) at roughly half the cost
-// and wall-clock. Opus 4.8 was not re-measured at medium, so the two are
-// compared at their respective defaults, not at equal effort.
-const DefaultStrongModel = "claude-code/claude-opus-5"
-
-// DefaultFastModel is the default fast model reference.
-// Opus 5 via the claude-code provider, at its default "medium" effort —
-// keyless like the strong model, so a fresh install scans without an API
-// key.
-//
-// AOI benchmark (4 reps, claude-code, effort=low — see aoiScanEffort in
-// cmd/prr/main.go): 87.0% mean coverage, range 76-96% across reps, 0-1
-// hallucinations, ~37-55s per scan. The fixture is noisy enough (±10
-// points on a repeated config) that single-rep AOI numbers mean little.
-// Haiku 4.5 managed only 32% coverage on the same fixture — 44 points
-// below Opus 5's worst rep, so that gap looks real despite being 1 rep.
-// Per-scan cost is not quoted: the Claude CLI serves repeat prompts from
-// its own cache, so reported input tokens (and therefore dollars) swing
-// several-fold between a cold and warm run of the same scan.
-//
-// Note this is a deliberate departure from "fast": Gemini Flash Lite
-// scanned in ~4.5s at $0.007 (3 reps, 100% must-find recall) — ~45×
-// cheaper and ~10× quicker. Opus 5 buys coverage and keyless setup at
-// that cost.
-const DefaultFastModel = "claude-code/claude-opus-5"
-
 // DefaultFastEffort pins the reasoning effort for the AOI pre-scan when
 // Config.FastEffort is unset.
 //
@@ -86,6 +50,10 @@ const DefaultFastModel = "claude-code/claude-opus-5"
 // through to claude-code's per-model default (medium for Opus), which
 // carries its own measured rationale in internal/ai/claudecode.go.
 const DefaultFastEffort = "low"
+
+// DefaultParallelReviews is the number of concurrent batch reviews used
+// when parallel_reviews is unset. It is applied in memory only.
+const DefaultParallelReviews = 3
 
 // Config holds the application configuration.
 //
@@ -171,8 +139,8 @@ func DefaultConfigPath() (string, error) {
 	return filepath.Join(home, ".config", "prr", "config.json"), nil
 }
 
-// Load reads the config from the default path.
-// Returns a descriptive error if the file is missing or malformed.
+// Load reads the config from the default path and validates it.
+// It never writes: a missing file is reported (see Validate), not created.
 func Load() (*Config, error) {
 	path, err := DefaultConfigPath()
 	if err != nil {
@@ -181,72 +149,18 @@ func Load() (*Config, error) {
 	return LoadFrom(path)
 }
 
-// LoadFrom reads and validates config from a specific path.
+// LoadFrom reads and validates config from a specific path. Legacy
+// fields are migrated in memory only; the file is left untouched until
+// the user saves (prr config, or an explicit choice in the TUI).
 func LoadFrom(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	cfg, err := LoadRawFrom(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			// Create default config file
-			if err := createDefault(path); err != nil {
-				return nil, fmt.Errorf("failed to create default config: %w", err)
-			}
-			return nil, fmt.Errorf("config file created at %s\n  Edit it to add your API key, then run prr again", path)
-		}
-		return nil, fmt.Errorf("failed to read config: %w", err)
+		return nil, err
 	}
-
-	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("invalid config JSON in %s: %w", path, err)
+	if err := cfg.Validate(); err != nil {
+		return nil, err
 	}
-
-	// ── Legacy migration ──────────────────────────────────────────────
-	// Check for old-format fields and migrate them to the new format.
-	migrated, migrateErr := migrateIfNeeded(data, &cfg)
-	if migrateErr != nil {
-		return nil, fmt.Errorf("config migration failed: %w", migrateErr)
-	}
-	if migrated {
-		// Persist the migrated config
-		if err := SaveTo(&cfg, path); err != nil {
-			// Non-fatal: we can still use the in-memory migrated config
-			fmt.Fprintf(os.Stderr, "Warning: could not save migrated config: %v\n", err)
-		}
-	}
-
-	// ── Resolve defaults ──────────────────────────────────────────────
-	if cfg.StrongModel == "" {
-		cfg.StrongModel = DefaultStrongModel
-	}
-	if cfg.FastModel == "" {
-		cfg.FastModel = DefaultFastModel
-	}
-
-	if cfg.ParallelReviews <= 0 {
-		cfg.ParallelReviews = 3
-	}
-
-	// ── Validate model refs ───────────────────────────────────────────
-	strongRef, err := ParseModelRef(cfg.StrongModel)
-	if err != nil {
-		return nil, fmt.Errorf("config: invalid strong_model: %w", err)
-	}
-	fastRef, err := ParseModelRef(cfg.FastModel)
-	if err != nil {
-		return nil, fmt.Errorf("config: invalid fast_model: %w", err)
-	}
-
-	// Check API keys exist for each provider used. Keyless providers
-	// (e.g. claude-code, which authenticates via its own CLI keychain)
-	// are exempt from this check.
-	if !IsKeylessProvider(strongRef.Provider) && cfg.APIKeyFor(strongRef.Provider) == "" {
-		return nil, fmt.Errorf("config: no API key for provider %q (used by strong_model %q). Add it under providers.%s.api_key", strongRef.Provider, cfg.StrongModel, strongRef.Provider)
-	}
-	if !IsKeylessProvider(fastRef.Provider) && cfg.APIKeyFor(fastRef.Provider) == "" {
-		return nil, fmt.Errorf("config: no API key for provider %q (used by fast_model %q). Add it under providers.%s.api_key", fastRef.Provider, cfg.FastModel, fastRef.Provider)
-	}
-
-	return &cfg, nil
+	return cfg, nil
 }
 
 // migrateIfNeeded checks for old-format config fields (provider, model, api_key, etc.)
@@ -381,13 +295,16 @@ func LoadRaw() (*Config, error) {
 }
 
 // LoadRawFrom reads config from a specific path without validation.
+// A missing file yields an empty config (nothing is created). Legacy
+// fields are migrated in memory only — the migrated form reaches disk
+// only when the user saves.
 func LoadRawFrom(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return &Config{
 				Providers:       make(map[string]ProviderConfig),
-				ParallelReviews: 3,
+				ParallelReviews: DefaultParallelReviews,
 			}, nil
 		}
 		return nil, fmt.Errorf("failed to read config: %w", err)
@@ -401,14 +318,12 @@ func LoadRawFrom(path string) (*Config, error) {
 		cfg.Providers = make(map[string]ProviderConfig)
 	}
 	if cfg.ParallelReviews <= 0 {
-		cfg.ParallelReviews = 3
+		cfg.ParallelReviews = DefaultParallelReviews
 	}
 
-	// Attempt migration for raw loads too (so config wizard sees new fields)
-	migrated, _ := migrateIfNeeded(data, &cfg)
-	if migrated {
-		_ = SaveTo(&cfg, path)
-	}
+	// A failed migration leaves the models unset; Validate then reports
+	// "no model configured" and points at prr config.
+	_, _ = migrateIfNeeded(data, &cfg)
 
 	return &cfg, nil
 }
@@ -448,30 +363,6 @@ func (c *Config) ConfiguredProviders() []string {
 	return result
 }
 
-// createDefault writes a template config file with placeholder values.
-func createDefault(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-
-	defaultCfg := map[string]any{
-		"strong_model": DefaultStrongModel,
-		"fast_model":   DefaultFastModel,
-		"providers": map[string]any{
-			"gemini": map[string]any{
-				"api_key": "YOUR_API_KEY",
-			},
-		},
-	}
-
-	data, err := json.MarshalIndent(defaultCfg, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return os.WriteFile(path, append(data, '\n'), 0600)
-}
-
 // Save writes the config back to the default path, preserving any fields
 // the user may have set manually. It re-reads the file first so that
 // only known fields are overwritten (provider, model, parallel_reviews).
@@ -505,10 +396,21 @@ func SaveTo(cfg *Config, path string) error {
 	if cfg.FastModel != "" {
 		existing["fast_model"] = cfg.FastModel
 	}
+	// Effort is per-slot and "" means "built-in default", so an empty
+	// value removes the key instead of being written as "".
+	for key, val := range map[string]string{"strong_effort": cfg.StrongEffort, "fast_effort": cfg.FastEffort} {
+		if val != "" {
+			existing[key] = val
+		} else {
+			delete(existing, key)
+		}
+	}
 	if cfg.Theme != "" {
 		existing["theme"] = cfg.Theme
 	}
-	if cfg.ParallelReviews > 0 {
+	// The in-memory default is not written unless the file already sets
+	// the field: nothing the user did not choose ends up on disk.
+	if _, had := existing["parallel_reviews"]; cfg.ParallelReviews > 0 && (had || cfg.ParallelReviews != DefaultParallelReviews) {
 		existing["parallel_reviews"] = cfg.ParallelReviews
 	}
 

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>prr: AI pull request reviewer in your terminal</title>
+<meta name="description" content="prr is an AI-powered pull request reviewer for the terminal: review diffs, navigate findings, comment and submit without leaving the CLI. Open source, MIT.">
+<meta name="color-scheme" content="light dark">
+<style>
+:root{--bg:#fbfbfa;--fg:#1d1f21;--mu:#5f6368;--ln:#d9dcdf;--code:#f0f1f2;--ac:#0b62c4}
+@media (prefers-color-scheme:dark){:root{--bg:#141618;--fg:#e6e7e8;--mu:#9aa0a6;--ln:#2e3236;--code:#1e2124;--ac:#6cb2ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
+main{max-width:42rem;margin:0 auto;padding:3rem 1rem}
+h1{font:700 2.4rem/1.1 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0 0 .5rem}
+h2{font-size:1.05rem;margin:2rem 0 .5rem}
+p,li{color:var(--mu)}
+p.lead{color:var(--fg);font-size:1.15rem;margin:0 0 2rem}
+a{color:var(--ac)}
+code{font:.9em ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:.1em .3em;border-radius:4px}
+.cmd{display:flex;align-items:stretch;border:1px solid var(--ln);border-radius:8px;background:var(--code);overflow:hidden}
+.cmd pre{flex:1;margin:0;padding:.8rem 1rem;overflow-x:auto;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+.cmd button{flex:none;border:0;border-left:1px solid var(--ln);background:transparent;color:var(--fg);font:inherit;font-size:.9rem;padding:0 1rem;cursor:pointer}
+.cmd button:hover{color:var(--ac)}
+.note{font-size:.9rem;margin-top:.6rem}
+ul{padding-left:1.2rem}
+footer{margin-top:3rem;padding-top:1rem;border-top:1px solid var(--ln);font-size:.9rem;color:var(--mu)}
+</style>
+</head>
+<body>
+<main>
+<h1>prr</h1>
+<p class="lead">AI-powered pull request reviewer in your terminal: review diffs, navigate findings, comment and submit without leaving the CLI.</p>
+
+<h2>Install</h2>
+<div class="cmd"><pre id="cmd">curl -fsSL https://andreujuanc.github.io/prr/install.sh | sh</pre><button type="button" id="copy">Copy</button></div>
+<p class="note">Linux (amd64, arm64). Installs <code>prr</code> into <code>~/.local/bin</code> after checking the release's signature and checksum; it stops at the first failed check. Needs curl and openssl&nbsp;3+. Read <a href="install.sh">the script</a> first, or install by hand: <a href="https://github.com/andreujuanc/prr#install">README</a>.</p>
+
+<h2>Update</h2>
+<p><code>prr update</code> installs the latest release, verified against the key built into prr. <code>prr update --check</code> only checks.</p>
+
+<h2>Prerequisites</h2>
+<ul>
+<li><a href="https://cli.github.com/">gh</a>, the GitHub CLI, logged in</li>
+<li><a href="https://github.com/dandavison/delta">delta</a> (git-delta)</li>
+<li>a model: a Gemini API key, or the <code>claude</code> CLI signed in</li>
+</ul>
+
+<footer><a href="https://github.com/andreujuanc/prr">github.com/andreujuanc/prr</a> · <a href="https://github.com/andreujuanc/prr#readme">README</a> · MIT</footer>
+</main>
+<script>
+document.getElementById("copy").addEventListener("click", function () {
+  var b = this, t = document.getElementById("cmd").textContent;
+  function done(ok) { b.textContent = ok ? "Copied" : "Press Ctrl+C"; setTimeout(function () { b.textContent = "Copy"; }, 2000); }
+  function fallback() { // select the command so the user can copy it
+    var r = document.createRange(); r.selectNodeContents(document.getElementById("cmd"));
+    var s = getSelection(); s.removeAllRanges(); s.addRange(r);
+    var ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
+    done(ok);
+  }
+  if (navigator.clipboard) navigator.clipboard.writeText(t).then(function () { done(true); }, fallback);
+  else fallback();
+});
+</script>
+</body>
+</html>
