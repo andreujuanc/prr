@@ -38,7 +38,7 @@ type ghCommentResponse struct {
 // FetchReviewComments retrieves all line-level review comments for a PR.
 func FetchReviewComments(prNumber string) ([]ReviewComment, error) {
 	cmd := exec.Command("gh", "api",
-		fmt.Sprintf("repos/{owner}/{repo}/pulls/%s/comments", prNumber),
+		fmt.Sprintf("repos/{owner}/{repo}/pulls/%s/comments?per_page=100", prNumber),
 		"--paginate",
 	)
 
@@ -50,8 +50,9 @@ func FetchReviewComments(prNumber string) ([]ReviewComment, error) {
 		return nil, fmt.Errorf("failed to fetch PR comments: %v\n%s", err, stderr.String())
 	}
 
-	var raw []ghCommentResponse
-	if err := json.Unmarshal(stdout.Bytes(), &raw); err != nil {
+	// --paginate emits one JSON array per page, concatenated.
+	raw, err := decodePaginatedArrays[ghCommentResponse](stdout.Bytes())
+	if err != nil {
 		return nil, fmt.Errorf("failed to parse PR comments: %v", err)
 	}
 

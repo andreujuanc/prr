@@ -105,7 +105,7 @@ type prFileREST struct {
 // with automatic pagination (no 100-file cap).
 // Uses {owner}/{repo} template variables resolved by gh to the current repo.
 func fetchPRFiles(prNumber int) ([]PRFile, error) {
-	endpoint := fmt.Sprintf("repos/{owner}/{repo}/pulls/%d/files", prNumber)
+	endpoint := fmt.Sprintf("repos/{owner}/{repo}/pulls/%d/files?per_page=100", prNumber)
 	cmd := exec.Command("gh", "api", endpoint, "--paginate")
 
 	var stdout, stderr bytes.Buffer
@@ -116,8 +116,9 @@ func fetchPRFiles(prNumber int) ([]PRFile, error) {
 		return nil, fmt.Errorf("gh api failed: %v\n%s", err, stderr.String())
 	}
 
-	var apiFiles []prFileREST
-	if err := json.Unmarshal(stdout.Bytes(), &apiFiles); err != nil {
+	// --paginate emits one JSON array per page, concatenated.
+	apiFiles, err := decodePaginatedArrays[prFileREST](stdout.Bytes())
+	if err != nil {
 		return nil, fmt.Errorf("failed to parse file list: %v", err)
 	}
 
