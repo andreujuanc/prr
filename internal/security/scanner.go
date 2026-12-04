@@ -17,6 +17,7 @@ import (
 
 	"github.com/andreujuanc/prr/internal/ai"
 	"github.com/andreujuanc/prr/internal/config"
+	"github.com/andreujuanc/prr/internal/git"
 )
 
 //go:embed prompts/aoi_scan.md
@@ -378,9 +379,9 @@ func buildAOIBatches(rawDiffs map[string]string) []aoiBatch {
 // width of the largest line number for readable alignment. A trailing
 // newline in the input produces a trailing newline in the output; no
 // content is added or removed. Intended for audit mode, where the
-// scanner sees whole files — PR mode passes unified diffs whose own
-// "@@" headers are the canonical line metadata and must not be
-// re-numbered.
+// scanner sees whole files. PR mode numbers diffs with
+// git.NumberDiffLines instead: sequential numbering of the diff text
+// would not match the file's line numbers.
 func prefixLineNumbers(body string) string {
 	if body == "" {
 		return ""
@@ -462,6 +463,8 @@ func buildAOIBatchesClassified(rawDiffs map[string]string, fileCategories map[st
 			content := e.diff
 			if auditMode {
 				content = prefixLineNumbers(content)
+			} else {
+				content = git.NumberDiffLines(content)
 			}
 			entry := fmt.Sprintf("=== %s ===\n%s\n\n", e.path, content)
 

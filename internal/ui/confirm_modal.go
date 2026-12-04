@@ -6,6 +6,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/andreujuanc/prr/internal/pipe"
+	"github.com/andreujuanc/prr/internal/review"
 	"github.com/andreujuanc/prr/internal/state"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -29,6 +30,7 @@ type confirmModal struct {
 	action   confirmAction
 	finding  *state.ReviewFinding  // non-nil for single-finding actions
 	findings []state.ReviewFinding // for batch review
+	plan     review.PostPlan       // for batch review: findings laid out, shown and posted
 	target   *pipe.Target          // for pipe actions
 	// For confirmDeleteCorruptState: the absolute path of the
 	// unparseable file and the error explaining why we couldn't load
@@ -36,6 +38,32 @@ type confirmModal struct {
 	// before they decide whether to delete.
 	statePath string
 	stateErr  error
+}
+
+// newBatchReviewModal asks to post every finding of the Review tab as
+// one GitHub review. The plan is computed once here, not per redraw;
+// Enter posts exactly what the modal shows (see executeConfirmAction).
+func (m *Model) newBatchReviewModal() *confirmModal {
+	findings := append([]state.ReviewFinding{}, m.reviewFindings...)
+	return &confirmModal{
+		action:   confirmBatchReview,
+		findings: findings,
+		plan:     review.PlanPost(findings, "", m.anchorDiffs),
+	}
+}
+
+// batchReviewOutput is the review a batch submit posts: findings (the
+// modal's), with the synthesized summary, missing tests and questions
+// when synthesis ran. The TUI default skips synthesis (the findings
+// come from DeepFindings, Structured is nil): findings only.
+func (m *Model) batchReviewOutput(findings []state.ReviewFinding) *state.ReviewOutput {
+	sr := &state.ReviewOutput{Verdict: "comment"}
+	if m.reviewState != nil && m.reviewState.Review != nil && m.reviewState.Review.Structured != nil {
+		s := *m.reviewState.Review.Structured
+		sr = &s
+	}
+	sr.Findings = findings
+	return sr
 }
 
 // ── Action menu ─────────────────────────────────────────────────────────
@@ -99,7 +127,10 @@ func (m *Model) renderConfirmModal() (string, bool) {
 		counts := severityCounts(findings)
 		files := uniqueFiles(findings)
 		b.WriteString(styleAccentBlueBold.Render("Submit GitHub Review?") + "\n\n")
-		b.WriteString(fmt.Sprintf("  %d inline comments: %s\n", len(findings), counts))
+		// Same plan publishBatchReview posts, so the counts match.
+		plan := modal.plan
+		b.WriteString(fmt.Sprintf("  %d findings: %s\n", len(findings), counts))
+		b.WriteString(fmt.Sprintf("  %d inline comments, %d in review body\n", len(plan.Inline), len(plan.General)+len(plan.Lower)))
 		b.WriteString(fmt.Sprintf("  %d files affected\n\n", len(files)))
 		b.WriteString(styleTextMuted.Render("[Enter] Submit   [Esc] Cancel"))
 
@@ -295,33 +326,6 @@ func formatFindingAsMarkdown(f state.ReviewFinding) string {
 	b.WriteString(f.Detail + "\n")
 	if f.Suggestion != "" {
 		b.WriteString(fmt.Sprintf("\n> **Suggestion:** %s\n", f.Suggestion))
-	}
-	b.WriteString("\n---\n_Posted by [prr](https://github.com/andreujuanc/prr) AI review_")
-	return b.String()
-}
-
-// formatBatchReviewBody formats the summary body for a batch review submission.
-func formatBatchReviewBody(sr *state.ReviewOutput) string {
-	var b strings.Builder
-	b.WriteString("## AI Review Summary\n\n")
-	if sr.Summary != "" {
-		b.WriteString(sr.Summary)
-		b.WriteString("\n\n")
-	}
-	counts := severityCounts(sr.Findings)
-	files := uniqueFiles(sr.Findings)
-	b.WriteString(fmt.Sprintf("**%d findings** across %d files: %s\n", len(sr.Findings), len(files), counts))
-	if len(sr.MissingTests) > 0 {
-		b.WriteString("\n### Missing tests\n")
-		for _, t := range sr.MissingTests {
-			fmt.Fprintf(&b, "- %s\n", t)
-		}
-	}
-	if len(sr.QuestionsForAuthor) > 0 {
-		b.WriteString("\n### Questions for the author\n")
-		for _, q := range sr.QuestionsForAuthor {
-			fmt.Fprintf(&b, "- %s\n", q)
-		}
 	}
 	b.WriteString("\n---\n_Posted by [prr](https://github.com/andreujuanc/prr) AI review_")
 	return b.String()

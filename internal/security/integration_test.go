@@ -91,10 +91,11 @@ func TestAOIScanPrompt_HasDedupeRule(t *testing.T) {
 //   - Audit mode MUST instruct the model to copy line numbers from the
 //     " NN: " input prefix verbatim. This is the only correctness
 //     anchor for audit-mode AOI line accuracy.
-//   - PR mode MUST instruct the model to use @@ -X,Y +A,B @@ hunk
-//     headers and MUST NOT instruct it to look for line-number prefixes
-//     (a previous version of the prompt had a "audit-mode rule above
-//     does not apply" caveat that was easy for models to mis-apply).
+//   - PR mode MUST instruct the model to copy the new-side line number
+//     git.NumberDiffLines prefixes each hunk line with, not to count
+//     from the @@ hunk headers (counting put AOIs, and the findings
+//     cited from them, a few lines off). It MUST NOT carry the audit
+//     rule: there the prefix is a whole-file line number.
 func TestAOIScanPrompt_ModeContentMatchesMode(t *testing.T) {
 	pr := AOIScanPrompt()
 	audit := AOIAuditPrompt()
@@ -109,8 +110,9 @@ func TestAOIScanPrompt_ModeContentMatchesMode(t *testing.T) {
 		t.Error("audit prompt missing audit-mode rules")
 	}
 
-	if !strings.Contains(pr, "@@ -X,Y +A,B @@") {
-		t.Error("PR prompt missing hunk-header instruction")
+	if !strings.Contains(pr, "prefixed with its line") || !strings.Contains(pr, "number in the new (head) version") ||
+		!strings.Contains(pr, "do not compute or count from the `@@` hunk headers") {
+		t.Error("PR prompt missing the copy-the-new-side-line-number instruction")
 	}
 	if !strings.Contains(pr, "ONLY flag code in the DIFF") {
 		t.Error("PR prompt missing PR-mode rules")

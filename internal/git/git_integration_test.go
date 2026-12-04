@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -170,6 +171,77 @@ func TestGetRawDiff_NonexistentFile(t *testing.T) {
 	}
 	if diff != "" {
 		t.Errorf("expected empty diff for nonexistent file, got %q", diff)
+	}
+}
+
+// ── GetAnchorDiff ───────────────────────────────────────────────────────
+
+// A renamed file must anchor only on the lines the PR edited, like
+// GitHub's diff: GetRawDiff shows it all added, and an inline comment
+// on any of those other lines gets the whole review rejected (422).
+func TestGetAnchorDiff_Rename(t *testing.T) {
+	cleanup := setupTestRepo(t)
+	defer cleanup()
+	dir, _ := os.Getwd()
+
+	var lines []string
+	for i := 1; i <= 20; i++ {
+		lines = append(lines, fmt.Sprintf("line %d", i))
+	}
+	content := strings.Join(lines, "\n") + "\n"
+	run(t, dir, "git", "checkout", "main")
+	os.WriteFile(filepath.Join(dir, "old.txt"), []byte(content), 0644)
+	os.WriteFile(filepath.Join(dir, "same.txt"), []byte("unchanged "+content), 0644)
+	run(t, dir, "git", "add", ".")
+	run(t, dir, "git", "commit", "-m", "add files")
+	run(t, dir, "git", "push", "origin", "main")
+	run(t, dir, "git", "checkout", "feature")
+	run(t, dir, "git", "rebase", "main")
+	run(t, dir, "git", "mv", "old.txt", "new.txt")
+	run(t, dir, "git", "mv", "same.txt", "moved.txt")
+	os.WriteFile(filepath.Join(dir, "new.txt"), []byte(strings.Replace(content, "line 10\n", "line ten\n", 1)), 0644)
+	run(t, dir, "git", "commit", "-am", "rename")
+	run(t, dir, "git", "push", "-f", "origin", "feature")
+
+	newLines := func(diff string) map[int]bool {
+		out := map[int]bool{}
+		for _, l := range ParseDiffLines(diff) {
+			if l.New > 0 {
+				out[l.New] = true
+			}
+		}
+		return out
+	}
+
+	raw, err := GetRawDiff("main", "feature", "new.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(newLines(raw)); got != 20 {
+		t.Fatalf("raw diff of a renamed file: %d new-side lines, want all 20 (precondition)", got)
+	}
+
+	anchor, err := GetAnchorDiff("main", "feature", PRFile{Path: "new.txt", PreviousPath: "old.txt"}, raw)
+	if err != nil {
+		t.Fatalf("GetAnchorDiff: %v", err)
+	}
+	got := newLines(anchor)
+	if !got[10] || got[1] || got[20] || len(got) != 7 {
+		t.Errorf("anchor lines = %v, want only the edited hunk 7..13", got)
+	}
+
+	pure, err := GetAnchorDiff("main", "feature", PRFile{Path: "moved.txt", PreviousPath: "same.txt"}, "unused")
+	if err != nil {
+		t.Fatalf("GetAnchorDiff (pure rename): %v", err)
+	}
+	if n := len(newLines(pure)); n != 0 {
+		t.Errorf("pure rename: %d anchorable lines, want 0", n)
+	}
+
+	// Not renamed: the raw diff, untouched.
+	fileRaw, _ := GetRawDiff("main", "feature", "file.go")
+	if d, err := GetAnchorDiff("main", "feature", PRFile{Path: "file.go"}, fileRaw); err != nil || d != fileRaw {
+		t.Errorf("non-renamed file: got (%q, %v), want the raw diff", d, err)
 	}
 }
 

@@ -412,19 +412,22 @@ func runAudit(debug bool, args []string) {
 
 	// Show actual token usage and cost
 	{
+		// Same fast/strong lane split as printReviewUsageReport. Audit
+		// snapshots every fast-client call (discovery, classification,
+		// boundaries, AOI) into u.AOI, so the lane is more than "AOI".
 		u := result.Usage
 		total := u.Total()
-		aoiPricing := audit.DefaultPricing(fastRef.ModelID)
-		reviewPricing := audit.DefaultPricing(strongRef.ModelID)
+		fast, strong := u.FastPhases(), u.StrongPhases()
+		fastCost := laneCostOf(fast, fastRef)
+		strongCost := laneCostOf(strong, strongRef)
 
-		aoiCost := float64(u.AOI.InputTokens)/1_000_000*aoiPricing.InputPerMTok +
-			float64(u.AOI.OutputTokens)/1_000_000*aoiPricing.OutputPerMTok
-		reviewCost := float64(u.Review.InputTokens+u.Recheck.InputTokens+u.Synth.InputTokens)/1_000_000*reviewPricing.InputPerMTok +
-			float64(u.Review.OutputTokens+u.Recheck.OutputTokens+u.Synth.OutputTokens)/1_000_000*reviewPricing.OutputPerMTok
-		totalCost := aoiCost + reviewCost
-
-		costLine := fmt.Sprintf("Tokens: %dk in / %dk out | AOI: $%.4f | Review: $%.4f | Total: $%.4f",
-			total.InputTokens/1000, total.OutputTokens/1000, aoiCost, reviewCost, totalCost)
+		costLine := fmt.Sprintf("Tokens: %dk in / %dk out | fast %s: %d calls, %s | strong %s: %d calls, %s",
+			total.InputTokens/1000, total.OutputTokens/1000,
+			fastRef.ModelID, fast.Calls, fastCost,
+			strongRef.ModelID, strong.Calls, strongCost)
+		if t, ok := formatCostTotal(fastCost, strongCost); ok {
+			costLine += " | total " + t
+		}
 		fmt.Fprintf(os.Stderr, "  %s %s\n", cliDim.Render("[cost]"), cliInfo.Render(costLine))
 	}
 	fmt.Fprintln(os.Stderr)
@@ -678,7 +681,7 @@ func runReview(debug bool, args []string) {
 	}
 
 	if ci {
-		runReviewCI(ctx, prNumber, reviewClient, aoiClient, opts, postMinSeverity, fastRef.ModelID, strongRef.ModelID)
+		runReviewCI(ctx, prNumber, reviewClient, aoiClient, opts, postMinSeverity, fastRef, strongRef)
 		return
 	}
 
@@ -839,7 +842,7 @@ func runReview(debug bool, args []string) {
 	// user has no way to see that after the fact unless it is reported
 	// by default. --quiet still suppresses it.
 	if !quiet {
-		printReviewUsageReport(result.Usage, fastRef.ModelID, strongRef.ModelID)
+		printReviewUsageReport(result.Usage, fastRef, strongRef)
 	}
 
 	// Export if requested
@@ -864,7 +867,8 @@ func runReview(debug bool, args []string) {
 			printError(fmt.Errorf("--post: missing PR head SHA; cannot anchor inline comments"))
 			os.Exit(1)
 		} else {
-			ok, err := confirmPost(prNumber, result.StructuredReview.Findings, postYes)
+			plan := review.PlanPost(result.StructuredReview.Findings, postMinSeverity, result.Diffs)
+			ok, err := confirmPost(prNumber, result.StructuredReview.Findings, plan, postYes)
 			if err != nil {
 				printError(err)
 				os.Exit(1)
@@ -876,7 +880,7 @@ func runReview(debug bool, args []string) {
 				if result.Since != "" {
 					scope = review.ReviewScope{Since: result.Since, Files: result.FilesReviewed}
 				}
-				n, err := review.PostStructuredReview(prNumber, result.PR.HeadRefOid, result.StructuredReview, postMinSeverity, scope)
+				n, err := review.PostStructuredReview(prNumber, result.PR.HeadRefOid, result.StructuredReview, result.Diffs, postMinSeverity, scope)
 				if err != nil {
 					printError(fmt.Errorf("posting review: %w", err))
 					os.Exit(1)
@@ -893,7 +897,7 @@ func runReview(debug bool, args []string) {
 // runReviewCI is `prr review --ci`: gate, review, post (see
 // review.RunCI). Exits non-zero on any failure so the required check
 // fails closed.
-func runReviewCI(ctx context.Context, prNumber string, reviewClient, aoiClient ai.Client, opts review.PRReviewOptions, postMinSeverity, fastModelID, strongModelID string) {
+func runReviewCI(ctx context.Context, prNumber string, reviewClient, aoiClient ai.Client, opts review.PRReviewOptions, postMinSeverity string, fastRef, strongRef config.ModelRef) {
 	trusted := os.Getenv("PRR_CI_REVIEWER")
 	if trusted == "" {
 		trusted = review.DefaultCIReviewer
@@ -911,12 +915,12 @@ func runReviewCI(ctx context.Context, prNumber string, reviewClient, aoiClient a
 				fmt.Fprintf(os.Stderr, "[%s] %s\n", phase, msg)
 			})
 			if res != nil {
-				printReviewUsageReport(res.Usage, fastModelID, strongModelID)
+				printReviewUsageReport(res.Usage, fastRef, strongRef)
 			}
 			return res, err
 		},
-		Post: func(headSHA string, sr *state.ReviewOutput, scope review.ReviewScope) (int, error) {
-			return review.PostStructuredReview(prNumber, headSHA, sr, postMinSeverity, scope)
+		Post: func(headSHA string, res *review.PRReviewResult, scope review.ReviewScope) (int, error) {
+			return review.PostStructuredReview(prNumber, headSHA, res.StructuredReview, res.Diffs, postMinSeverity, scope)
 		},
 		Out: os.Stderr,
 	})
@@ -935,7 +939,7 @@ func runReviewCI(ctx context.Context, prNumber string, reviewClient, aoiClient a
 // lane's share of a run invisible in a single total. That share is the
 // thing worth seeing: discovery, classification and the AOI pre-scan all
 // bill to it.
-func printReviewUsageReport(u review.PhaseUsage, fastModelID, strongModelID string) {
+func printReviewUsageReport(u review.PhaseUsage, fastRef, strongRef config.ModelRef) {
 	total := u.Total()
 	if total.Calls == 0 && total.InputTokens == 0 {
 		// Fully cached run — nothing was spent, so say that rather
@@ -949,24 +953,18 @@ func printReviewUsageReport(u review.PhaseUsage, fastModelID, strongModelID stri
 	fmt.Fprintln(os.Stderr, cliDim.Render(u.FormatSummary()))
 
 	fast, strong := u.FastPhases(), u.StrongPhases()
-	fastCost := laneCostUSD(fast, fastModelID)
-	strongCost := laneCostUSD(strong, strongModelID)
+	// Copilot CLI lanes show the AI credits each call was billed — the
+	// org's actual cost — in place of a dollar figure prr does not know.
+	fastCost := laneCostOf(fast, fastRef)
+	strongCost := laneCostOf(strong, strongRef)
 
-	fmt.Fprintf(os.Stderr, "  %s %s\n",
-		cliDim.Render("[cost]"),
-		cliInfo.Render(fmt.Sprintf("fast %s: %d calls, ~$%.4f | strong %s: %d calls, ~$%.4f | total ~$%.4f",
-			fastModelID, fast.Calls, fastCost,
-			strongModelID, strong.Calls, strongCost,
-			fastCost+strongCost)))
-
-	// Copilot CLI reports what each call was billed in AI credits; that,
-	// not the token-price estimate above, is the org's actual cost.
-	if total.AICredits > 0 {
-		fmt.Fprintf(os.Stderr, "  %s %s\n",
-			cliDim.Render("[credits]"),
-			cliInfo.Render(fmt.Sprintf("fast: %.2f AI credits | strong: %.2f AI credits | total: %.2f AI credits",
-				fast.AICredits, strong.AICredits, total.AICredits)))
+	costLine := fmt.Sprintf("fast %s: %d calls, %s | strong %s: %d calls, %s",
+		fastRef.ModelID, fast.Calls, fastCost,
+		strongRef.ModelID, strong.Calls, strongCost)
+	if t, ok := formatCostTotal(fastCost, strongCost); ok {
+		costLine += " | total " + t
 	}
+	fmt.Fprintf(os.Stderr, "  %s %s\n", cliDim.Render("[cost]"), cliInfo.Render(costLine))
 
 	// A truncated call means the turn cap cut an investigation short, so
 	// the findings from it are incomplete. Say so plainly — the whole
@@ -981,33 +979,12 @@ func printReviewUsageReport(u review.PhaseUsage, fastModelID, strongModelID stri
 	fmt.Fprintln(os.Stderr)
 }
 
-// laneCostUSD prices one lane's usage. Providers that report cost
-// natively win over the token-price estimate — for the claude-code
-// provider neither is meaningful in dollars (it bills against a
-// subscription quota, not per token), which is exactly why the call
-// counts above are the number to steer by.
-func laneCostUSD(u ai.TokenUsage, modelID string) float64 {
-	if u.ReportedCostUSD > 0 {
-		return u.ReportedCostUSD
-	}
-	p := audit.DefaultPricing(modelID)
-	return float64(u.InputTokens)/1_000_000*p.InputPerMTok +
-		float64(u.OutputTokens)/1_000_000*p.OutputPerMTok
-}
-
 // confirmPost prompts the user to confirm posting findings to GitHub.
 // When yes=true the prompt is skipped. In a non-interactive context
 // (stdin is not a TTY) the call fails loudly so a CI job without --yes
 // errors immediately instead of blocking forever on a stdin read.
-func confirmPost(prNumber string, findings []state.ReviewFinding, yes bool) (bool, error) {
-	inline := 0
-	for _, f := range findings {
-		if f.File != "" && f.Line > 0 {
-			inline++
-		}
-	}
-	summary := fmt.Sprintf("%d finding(s), %d inline, severity: %s",
-		len(findings), inline, summarizeSeverities(findings))
+func confirmPost(prNumber string, findings []state.ReviewFinding, plan review.PostPlan, yes bool) (bool, error) {
+	summary := postSummary(findings, plan)
 
 	if yes {
 		fmt.Fprintf(os.Stderr, "  %s %s — posting (--yes)\n\n",
@@ -1030,6 +1007,14 @@ func confirmPost(prNumber string, findings []state.ReviewFinding, yes bool) (boo
 	}
 	ans := strings.ToLower(strings.TrimSpace(line))
 	return ans == "y" || ans == "yes", nil
+}
+
+// postSummary is the confirmation line: the inline count is what
+// PostStructuredReview will post inline for the same plan, the rest
+// go in the review body.
+func postSummary(findings []state.ReviewFinding, plan review.PostPlan) string {
+	return fmt.Sprintf("%d finding(s), %d inline, %d in review body, severity: %s",
+		len(findings), len(plan.Inline), len(plan.General)+len(plan.Lower), summarizeSeverities(findings))
 }
 
 // summarizeSeverities returns a compact "2 critical · 3 high · 1 med"

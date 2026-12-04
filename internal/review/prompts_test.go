@@ -577,3 +577,27 @@ func TestBuildIndividualPrompt_SiblingDeviationCapsSiblingList(t *testing.T) {
 		}
 	}
 }
+
+// Deep review prompts show diffs numbered with new-side line numbers,
+// and say so: counting from "@@" headers put findings a few lines off,
+// on the wrong (often blank) line once posted.
+func TestPRDiffPromptsAreLineNumbered(t *testing.T) {
+	diff := "@@ -10,2 +10,3 @@\n a()\n-b()\n+c()\n+d()\n"
+	aoi := security.AreaOfInterest{File: "a.go", Line: 11, Category: "correctness"}
+	individual := BuildIndividualPrompt(ModePR, "", "", "", nil, ReviewCall{
+		Type: "individual", AOIs: []security.AreaOfInterest{aoi}, Files: []string{"a.go"},
+		FileDiffs: map[string]string{"a.go": diff},
+	})
+	grouped := BuildGroupedPrompt(ModePR, "", "", "", nil, ReviewCall{
+		Type: "grouped", AOIs: []security.AreaOfInterest{aoi}, Files: []string{"a.go"},
+		FileDiffs: map[string]string{"a.go": diff},
+	})
+	batch := BuildBatchMessages(Batch{Files: []string{"a.go"}, Diffs: "=== a.go ===\n" + diff})[0].Content
+	for name, p := range map[string]string{"individual": individual, "grouped": grouped, "batch": batch} {
+		for _, want := range []string{"10:  a()\n", "    -b()\n", "11: +c()\n", "12: +d()\n", numberedDiffNote} {
+			if !strings.Contains(p, want) {
+				t.Errorf("%s prompt lacks %q", name, want)
+			}
+		}
+	}
+}

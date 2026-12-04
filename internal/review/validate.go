@@ -56,7 +56,7 @@ var validSeverities = map[string]bool{
 //   - File trimmed of leading "./"; resolved against prFiles
 //     (case-sensitive). Not-in-PR → drop.
 //   - Line: when out of every hunk for that file, snap to the
-//     nearest hunk's start line (warn, don't drop). When no hunks
+//     nearest line of the nearest hunk (warn, don't drop). When no hunks
 //     are known for the file, leave Line as-is.
 //   - PR-level findings (File == "") are preserved.
 //
@@ -158,28 +158,32 @@ func normaliseFilePath(p string) string {
 }
 
 // snapLineToHunk returns line unchanged if it falls within any hunk in
-// hunks; otherwise returns the start of the hunk nearest to line. When
-// hunks is empty, returns line unchanged (no information to snap to).
+// hunks; otherwise returns the hunk line closest to it (a hunk's first
+// or last line). When hunks is empty, returns line unchanged (no
+// information to snap to).
+//
+// It snaps to the nearest edge rather than the nearest hunk's start:
+// a hunk starts with unchanged context lines, so a line cited just
+// past a hunk's end used to jump back to the top of the hunk, onto
+// code unrelated to the finding (often a blank line).
 func snapLineToHunk(line int, hunks []HunkRange) int {
 	if len(hunks) == 0 {
 		return line
 	}
+	best, bestDist := line, -1
 	for _, h := range hunks {
 		if line >= h.Start && line < h.End {
 			return line
 		}
-	}
-	// Out of every hunk — snap to whichever hunk's start is closest.
-	bestIdx := 0
-	bestDist := abs(line - hunks[0].Start)
-	for i := 1; i < len(hunks); i++ {
-		d := abs(line - hunks[i].Start)
-		if d < bestDist {
-			bestIdx = i
-			bestDist = d
+		edge := h.Start
+		if line >= h.End {
+			edge = h.End - 1
+		}
+		if d := abs(line - edge); bestDist < 0 || d < bestDist {
+			best, bestDist = edge, d
 		}
 	}
-	return hunks[bestIdx].Start
+	return best
 }
 
 func abs(x int) int {

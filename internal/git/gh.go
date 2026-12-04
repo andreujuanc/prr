@@ -99,6 +99,8 @@ type prFileREST struct {
 	Filename  string `json:"filename"`
 	Additions int    `json:"additions"`
 	Deletions int    `json:"deletions"`
+	// PreviousFilename is set for renamed files.
+	PreviousFilename string `json:"previous_filename"`
 }
 
 // fetchPRFiles retrieves all changed files for a PR using the REST API
@@ -125,9 +127,10 @@ func fetchPRFiles(prNumber int) ([]PRFile, error) {
 	files := make([]PRFile, len(apiFiles))
 	for i, f := range apiFiles {
 		files[i] = PRFile{
-			Path:      f.Filename,
-			Additions: f.Additions,
-			Deletions: f.Deletions,
+			Path:         f.Filename,
+			Additions:    f.Additions,
+			Deletions:    f.Deletions,
+			PreviousPath: f.PreviousFilename,
 		}
 	}
 

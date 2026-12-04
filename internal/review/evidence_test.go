@@ -308,6 +308,39 @@ func TestVerifyEvidence_NoLineRangeFallsBackToFullFile(t *testing.T) {
 	}
 }
 
+// Prompts show diffs numbered like " 42: +code" (git.NumberDiffLines).
+// A snippet copied with that gutter is still real code: rejecting it
+// costs a corrector call or drops a true finding.
+func TestVerifyEvidence_NumberedDiffGutter(t *testing.T) {
+	root, rel := writeTestFile(t, "x.go", "package x\n\nfunc F() {\n\tif err := g(); err != nil {\n\t\treturn\n\t}\n}\n")
+	yamlRoot, yamlRel := writeTestFile(t, "c.yaml", "1:  one\n2:  two\n")
+	cases := []struct {
+		name    string
+		root    string
+		file    string
+		snippet string
+		want    evidenceVerdict
+	}{
+		{"added line with gutter", root, rel, " 4: +\tif err := g(); err != nil {", evidenceOK},
+		{"added and context lines, wide gutter", root, rel, "  4: +\tif err := g(); err != nil {\n  5:  \t\treturn\n  6:  \t}", evidenceOK},
+		{"blank context line in between", root, rel, " 1:  package x\n 2:\n 3: +func F() {", evidenceOK},
+		{"gutter around code that is not there", root, rel, " 4: +\tif err := h(); err != nil {", evidenceMismatch},
+		// Only strip when the whole snippet is shaped like a gutter:
+		// a single unprefixed line means it is not a diff copy.
+		{"partly gutter-shaped", root, rel, " 4: +\tif err := g(); err != nil {\n\t\treturn 1", evidenceMismatch},
+		// Code that looks like a gutter still matches as written.
+		{"YAML integer keys", yamlRoot, yamlRel, "1:  one\n2:  two", evidenceOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := state.DeepFinding{File: tc.file, Lines: "4", EvidenceSnippet: tc.snippet}
+			if got := verifyEvidence(tc.root, f); got != tc.want {
+				t.Errorf("verifyEvidence(%q) = %v, want %v", tc.snippet, got, tc.want)
+			}
+		})
+	}
+}
+
 // ── normalizeWhitespace ─────────────────────────────────────────────────
 
 func TestNormalizeWhitespace_CollapsesRuns(t *testing.T) {
