@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -518,6 +519,7 @@ func runReview(debug bool, args []string) {
 	post := false
 	postYes := false
 	ci := false
+	var since string
 	var reviewModeStr string
 	var minSeverityStr string
 	var postMinSeverityStr string
@@ -543,6 +545,8 @@ func runReview(debug bool, args []string) {
 			postYes = true
 		} else if arg == "--ci" {
 			ci = true
+		} else if after, ok := strings.CutPrefix(arg, "--since="); ok {
+			since = after
 		} else if after, ok := strings.CutPrefix(arg, "--post-min-severity="); ok {
 			postMinSeverityStr = after
 		} else if after, ok := strings.CutPrefix(arg, "--review-mode="); ok {
@@ -572,6 +576,12 @@ func runReview(debug bool, args []string) {
 	if prNumber == "" {
 		printReviewUsage()
 		printError(fmt.Errorf("PR number is required: prr review <number>"))
+		os.Exit(1)
+	}
+
+	// --ci picks the incremental base itself: the last prr review.
+	if ci && since != "" {
+		printError(fmt.Errorf("--since cannot be combined with --ci (--ci reviews incrementally on its own)"))
 		os.Exit(1)
 	}
 
@@ -664,6 +674,7 @@ func runReview(debug bool, args []string) {
 		BugPriors:          bugPriors,
 		ReviewMode:         reviewMode,
 		MinSeverity:        minSeverity,
+		Since:              since,
 	}
 
 	if ci {
@@ -689,6 +700,12 @@ func runReview(debug bool, args []string) {
 	} else {
 		headerInfo := fmt.Sprintf("review: %s  aoi: %s", cfg.StrongModel, cfg.FastModel)
 		result, err = review.RunWithUI(ctx, reviewClient, aoiClient, opts, "PR #"+prNumber, headerInfo)
+	}
+	if errors.Is(err, review.ErrNothingToReview) {
+		if !quiet {
+			fmt.Fprintf(os.Stderr, "  %s\n\n", cliInfo.Render(err.Error()))
+		}
+		os.Exit(0)
 	}
 	if err != nil {
 		printError(err)
@@ -855,7 +872,11 @@ func runReview(debug bool, args []string) {
 			if !ok {
 				fmt.Fprintf(os.Stderr, "  %s post cancelled\n\n", cliDim.Render("--post:"))
 			} else {
-				n, err := review.PostStructuredReview(prNumber, result.PR.HeadRefOid, result.StructuredReview, postMinSeverity)
+				var scope review.ReviewScope
+				if result.Since != "" {
+					scope = review.ReviewScope{Since: result.Since, Files: result.FilesReviewed}
+				}
+				n, err := review.PostStructuredReview(prNumber, result.PR.HeadRefOid, result.StructuredReview, postMinSeverity, scope)
 				if err != nil {
 					printError(fmt.Errorf("posting review: %w", err))
 					os.Exit(1)
@@ -873,11 +894,19 @@ func runReview(debug bool, args []string) {
 // review.RunCI). Exits non-zero on any failure so the required check
 // fails closed.
 func runReviewCI(ctx context.Context, prNumber string, reviewClient, aoiClient ai.Client, opts review.PRReviewOptions, postMinSeverity, fastModelID, strongModelID string) {
+	trusted := os.Getenv("PRR_CI_REVIEWER")
+	if trusted == "" {
+		trusted = review.DefaultCIReviewer
+	}
 	err := review.RunCI(ctx, review.CIRun{
 		PR:      prNumber,
-		Trusted: os.Getenv("PRR_CI_REVIEWER"),
+		Trusted: trusted,
 		GH:      review.GhCI{},
-		Review: func(ctx context.Context) (*review.PRReviewResult, error) {
+		Review: func(ctx context.Context, since string) (*review.PRReviewResult, error) {
+			opts.Since = since
+			// Earlier findings shown to an incremental review come only
+			// from the trusted identity, like the markers.
+			opts.PriorFindingsBy = trusted
 			res, err := review.RunPRReview(ctx, reviewClient, aoiClient, opts, func(phase, msg string) {
 				fmt.Fprintf(os.Stderr, "[%s] %s\n", phase, msg)
 			})
@@ -886,8 +915,8 @@ func runReviewCI(ctx context.Context, prNumber string, reviewClient, aoiClient a
 			}
 			return res, err
 		},
-		Post: func(headSHA string, sr *state.ReviewOutput) (int, error) {
-			return review.PostStructuredReview(prNumber, headSHA, sr, postMinSeverity)
+		Post: func(headSHA string, sr *state.ReviewOutput, scope review.ReviewScope) (int, error) {
+			return review.PostStructuredReview(prNumber, headSHA, sr, postMinSeverity, scope)
 		},
 		Out: os.Stderr,
 	})
@@ -1067,9 +1096,11 @@ func printReviewUsage() {
 	fmt.Fprintf(os.Stderr, "    --yes, -y            Skip the confirmation prompt for --post (required in non-TTY contexts)\n")
 	fmt.Fprintf(os.Stderr, "    --post-min-severity=<lvl> Post findings below <lvl> in a collapsed list in the review\n")
 	fmt.Fprintf(os.Stderr, "                         body instead of inline comments (env PRR_POST_MIN_SEVERITY)\n")
+	fmt.Fprintf(os.Stderr, "    --since=<sha>        Review only the PR changes made since commit <sha> (must be an\n")
+	fmt.Fprintf(os.Stderr, "                         ancestor of the PR head); findings elsewhere are dropped\n")
 	fmt.Fprintf(os.Stderr, "    --ci                 Required-check mode for GitHub Actions: implies --post --yes;\n")
-	fmt.Fprintf(os.Stderr, "                         skips drafts, fails forks, reviews each PR once (label\n")
-	fmt.Fprintf(os.Stderr, "                         prr:rereview to review again), fails closed on any error\n")
+	fmt.Fprintf(os.Stderr, "                         skips drafts, fails forks, reviews the whole PR once, then\n")
+	fmt.Fprintf(os.Stderr, "                         each push incrementally; fails closed on any error\n")
 	fmt.Fprintf(os.Stderr, "    --min-severity=<lvl> Drop deep-review findings below <lvl> before recheck\n")
 	fmt.Fprintf(os.Stderr, "                         and later phases (critical|high|medium|low|nit)\n\n")
 }

@@ -47,7 +47,7 @@ func TestSplitByPostSeverity(t *testing.T) {
 func TestFormatBatchBody_LowerFindingsCollapsed(t *testing.T) {
 	sr := &state.ReviewOutput{Summary: "Looks risky.", Findings: postFixture()}
 	_, lower := splitByPostSeverity(sr.Findings, "medium")
-	body := formatBatchBody(sr, lower, "medium")
+	body := formatBatchBody(sr, lower, "medium", "")
 
 	// Counts still cover every finding, not just the inline ones.
 	if !strings.Contains(body, "**5 findings**") || !strings.Contains(body, "1 critical · 1 high · 1 med · 1 low · 1 nit") {
@@ -64,14 +64,14 @@ func TestFormatBatchBody_LowerFindingsCollapsed(t *testing.T) {
 	}
 
 	// Without a threshold there is no collapsed block.
-	if b := formatBatchBody(sr, nil, ""); strings.Contains(b, "<details>") {
+	if b := formatBatchBody(sr, nil, "", ""); strings.Contains(b, "<details>") {
 		t.Errorf("unexpected collapsed block:\n%s", b)
 	}
 }
 
 // A clean PR still gets a review so the --ci marker exists.
 func TestFormatBatchBody_NoFindings(t *testing.T) {
-	body := formatBatchBody(&state.ReviewOutput{}, nil, "")
+	body := formatBatchBody(&state.ReviewOutput{}, nil, "", "")
 	if !strings.Contains(body, "No findings") || strings.Contains(body, "**0 findings**") {
 		t.Errorf("body = %q", body)
 	}
@@ -79,9 +79,40 @@ func TestFormatBatchBody_NoFindings(t *testing.T) {
 
 func TestReviewMarkerRoundTrip(t *testing.T) {
 	sha := "0123456789abcdef0123456789abcdef01234567"
-	body := formatBatchBody(&state.ReviewOutput{}, nil, "") + "\n\n" + ReviewMarker(sha)
+	body := formatBatchBody(&state.ReviewOutput{}, nil, "", "") + "\n\n" + ReviewMarker(sha)
 	r := reviewBy(DefaultCIReviewer, body)
-	if heads := trustedReviewedHeads([]git.PRReview{r}, DefaultCIReviewer); !heads[sha] {
+	if got := latestTrustedMarker([]git.PRReview{r}, DefaultCIReviewer); got != sha {
 		t.Errorf("marker not recognised in %q", body)
+	}
+}
+
+// An incremental review says so (readers should not take it for a
+// review of the whole PR), and a clean one still posts so the marker
+// moves to the new head.
+func TestFormatBatchBody_Incremental(t *testing.T) {
+	scope := ReviewScope{Since: "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Files: 2}
+	note := scope.note("2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	if note != "Incremental review of `1111111..2222222` (2 files): only the changes since the last prr review." {
+		t.Errorf("note = %q", note)
+	}
+	if (ReviewScope{}).note("2222222") != "" {
+		t.Error("a full review has no incremental note")
+	}
+
+	clean := formatBatchBody(&state.ReviewOutput{}, nil, "", note)
+	if !strings.Contains(clean, note) || !strings.Contains(clean, "**No new findings.**") {
+		t.Errorf("clean incremental body = %q", clean)
+	}
+	withFindings := formatBatchBody(&state.ReviewOutput{Findings: postFixture()}, nil, "", note)
+	if !strings.Contains(withFindings, note) || !strings.Contains(withFindings, "**5 findings**") {
+		t.Errorf("incremental body = %q", withFindings)
+	}
+}
+
+// Earlier prr findings are recognised by the signature every inline
+// comment carries; the two must stay in sync.
+func TestFindingMarkdownCarriesSignature(t *testing.T) {
+	if !strings.Contains(formatFindingMarkdown(postFixture()[0]), prrCommentSignature) {
+		t.Error("inline comments must end with prrCommentSignature")
 	}
 }

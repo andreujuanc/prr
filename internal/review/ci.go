@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -11,12 +12,10 @@ import (
 )
 
 // `prr review --ci`: the required-check mode run by a central workflow
-// (GitHub org ruleset). It reviews each PR once, fails closed, and uses
-// a hidden marker in the posted review to remember what it reviewed.
-
-// CIRereviewLabel asks --ci for a fresh review of a PR it already
-// reviewed. It is one-shot: removed after the new review is posted.
-const CIRereviewLabel = "prr:rereview"
+// (GitHub org ruleset). The first run reviews the whole PR; every later
+// push gets an incremental review of what changed since the last prr
+// review. It fails closed, and uses a hidden marker in each posted
+// review to remember the commit it reviewed.
 
 // DefaultCIReviewer is the login whose reviews --ci trusts as its own:
 // reviews posted with the Actions job token. Override with
@@ -31,21 +30,29 @@ func ReviewMarker(headSHA string) string {
 
 var reviewMarkerRe = regexp.MustCompile(`<!-- prr-review head=([0-9a-f]{7,64}) -->`)
 
-// trustedReviewedHeads returns the head SHAs recorded by markers in
-// reviews authored by trusted. Markers anyone else posted are ignored:
-// otherwise pasting the marker into a review would skip the required
+// latestTrustedMarker returns the head SHA recorded by the most
+// recently submitted review authored by trusted that carries a marker
+// ("" when there is none). Markers anyone else posted are ignored:
+// otherwise pasting a marker into a review would skip the required
 // review.
-func trustedReviewedHeads(reviews []git.PRReview, trusted string) map[string]bool {
-	heads := map[string]bool{}
+func latestTrustedMarker(reviews []git.PRReview, trusted string) string {
+	var latest string
+	var latestReview git.PRReview
 	for _, r := range reviews {
 		if r.User.Login != trusted {
 			continue
 		}
-		for _, m := range reviewMarkerRe.FindAllStringSubmatch(r.Body, -1) {
-			heads[m[1]] = true
+		m := reviewMarkerRe.FindAllStringSubmatch(r.Body, -1)
+		if len(m) == 0 {
+			continue
+		}
+		// The API lists reviews oldest first; on equal (or missing)
+		// times the later one wins.
+		if latest == "" || !r.SubmittedAt.Before(latestReview.SubmittedAt) {
+			latest, latestReview = m[len(m)-1][1], r
 		}
 	}
-	return heads
+	return latest
 }
 
 // CIAction is what the gate decided.
@@ -62,14 +69,16 @@ type CIGate struct {
 	Action  CIAction
 	Message string
 	HeadSHA string
-	// Rereview is set when the review runs because of CIRereviewLabel;
-	// the label is removed once the review is posted.
-	Rereview bool
+	// Since is set for an incremental review: the commit of the last
+	// prr review. Empty means a full review.
+	Since string
 }
 
-// DecideCIGate decides, before any model call, whether this run reviews
-// the PR. localHead is the commit checked out for the run.
-func DecideCIGate(st git.PRGateState, reviews []git.PRReview, localHead, trusted string) CIGate {
+// DecideCIGate decides, before any model call, whether and how this run
+// reviews the PR. localHead is the commit checked out for the run;
+// checkSince is git.CheckSince (whether the last reviewed commit can be
+// diffed against the head).
+func DecideCIGate(st git.PRGateState, reviews []git.PRReview, localHead, trusted string, checkSince func(since, head string) error) CIGate {
 	head := st.HeadRefOid
 	switch {
 	case st.IsDraft:
@@ -88,17 +97,25 @@ func DecideCIGate(st git.PRGateState, reviews []git.PRReview, localHead, trusted
 			short(localHead), short(head))}
 	}
 
-	reviewed := trustedReviewedHeads(reviews, trusted)
-	if reviewed[head] {
+	last := latestTrustedMarker(reviews, trusted)
+	switch {
+	case last == "":
+		return CIGate{Action: CIReview, HeadSHA: head, Message: "reviewing " + short(head)}
+	case last == head:
 		return CIGate{Action: CISkip, HeadSHA: head, Message: "already reviewed: " + short(head)}
 	}
-	if len(reviewed) > 0 {
-		if !st.HasLabel(CIRereviewLabel) {
-			return CIGate{Action: CISkip, HeadSHA: head, Message: fmt.Sprintf("already reviewed (add the %q label and push or re-run to review again)", CIRereviewLabel)}
+	if err := checkSince(last, head); err != nil {
+		why := "it is not in the head's history (rebased or force-pushed?)"
+		if errors.Is(err, git.ErrSinceMissing) {
+			why = "it is not in this checkout (force-pushed away, or a shallow checkout: use fetch-depth: 0)"
+		} else if !errors.Is(err, git.ErrSinceNotAncestor) {
+			why = err.Error()
 		}
-		return CIGate{Action: CIReview, HeadSHA: head, Rereview: true, Message: fmt.Sprintf("re-reviewing %s (%q label)", short(head), CIRereviewLabel)}
+		return CIGate{Action: CIReview, HeadSHA: head, Message: fmt.Sprintf(
+			"reviewing %s in full: cannot diff from the last reviewed commit %s: %s", short(head), short(last), why)}
 	}
-	return CIGate{Action: CIReview, HeadSHA: head, Message: "reviewing " + short(head)}
+	return CIGate{Action: CIReview, HeadSHA: head, Since: last, Message: fmt.Sprintf(
+		"incremental review of %s..%s", short(last), short(head))}
 }
 
 // CIGitHub is the GitHub/git access --ci needs; the real implementation
@@ -107,7 +124,7 @@ type CIGitHub interface {
 	GateState(pr string) (git.PRGateState, error)
 	Reviews(pr string) ([]git.PRReview, error)
 	LocalHead() (string, error)
-	RemoveLabel(pr, label string) error
+	CheckSince(since, head string) error
 }
 
 // GhCI is the CIGitHub backed by the gh and git CLIs.
@@ -116,17 +133,18 @@ type GhCI struct{}
 func (GhCI) GateState(pr string) (git.PRGateState, error) { return git.FetchPRGateState(pr) }
 func (GhCI) Reviews(pr string) ([]git.PRReview, error)    { return git.FetchPRReviews(pr) }
 func (GhCI) LocalHead() (string, error)                   { return git.LocalHead() }
-func (GhCI) RemoveLabel(pr, label string) error           { return git.RemovePRLabel(pr, label) }
+func (GhCI) CheckSince(since, head string) error          { return git.CheckSince(since, head) }
 
 // CIRun wires one --ci run.
 type CIRun struct {
 	PR      string
 	Trusted string // login whose markers count; DefaultCIReviewer if empty
 	GH      CIGitHub
-	// Review runs the review pipeline.
-	Review func(ctx context.Context) (*PRReviewResult, error)
+	// Review runs the review pipeline; since is PRReviewOptions.Since
+	// ("" = full review).
+	Review func(ctx context.Context, since string) (*PRReviewResult, error)
 	// Post posts the review for headSHA (PostStructuredReview).
-	Post func(headSHA string, sr *state.ReviewOutput) (int, error)
+	Post func(headSHA string, sr *state.ReviewOutput, scope ReviewScope) (int, error)
 	Out  io.Writer // progress / outcome lines
 }
 
@@ -154,7 +172,7 @@ func RunCI(ctx context.Context, r CIRun) error {
 			return err
 		}
 	}
-	gate := DecideCIGate(st, reviews, local, trusted)
+	gate := DecideCIGate(st, reviews, local, trusted, r.GH.CheckSince)
 	switch gate.Action {
 	case CISkip:
 		say("%s", gate.Message)
@@ -164,7 +182,13 @@ func RunCI(ctx context.Context, r CIRun) error {
 	}
 	say("%s", gate.Message)
 
-	res, err := r.Review(ctx)
+	res, err := r.Review(ctx, gate.Since)
+	if gate.Since != "" && errors.Is(err, ErrNothingToReview) {
+		// Not posting leaves the marker where it was: the next push
+		// diffs from it again and still covers everything.
+		say("nothing new to review since %s", shortSHA(gate.Since))
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("review failed: %w", err)
 	}
@@ -187,17 +211,15 @@ func RunCI(ctx context.Context, r CIRun) error {
 		return nil
 	}
 
-	n, err := r.Post(gate.HeadSHA, res.StructuredReview)
+	var scope ReviewScope
+	if gate.Since != "" {
+		scope = ReviewScope{Since: gate.Since, Files: res.FilesReviewed}
+	}
+	n, err := r.Post(gate.HeadSHA, res.StructuredReview, scope)
 	if err != nil {
 		return fmt.Errorf("posting review: %w", err)
 	}
 	say("posted review of %s (%d finding(s), %d inline comment(s))", short(gate.HeadSHA), len(res.StructuredReview.Findings), n)
-
-	if gate.Rereview {
-		if err := r.GH.RemoveLabel(r.PR, CIRereviewLabel); err != nil {
-			say("warning: could not remove the %q label: %v", CIRereviewLabel, err)
-		}
-	}
 	return nil
 }
 
