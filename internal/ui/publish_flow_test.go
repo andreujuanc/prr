@@ -64,7 +64,7 @@ func TestComputeHashes_AnchorDiffs(t *testing.T) {
 	t.Chdir(work)
 
 	files := []git.PRFile{{Path: "a.go"}, {Path: "package-lock.json"}, {Path: "new.txt", PreviousPath: "old.txt"}}
-	msg, ok := computeHashes("1", "main", "feature", files)().(DiffHashedMsg)
+	msg, ok := computeHashes("1", "main", "feature", files, true)().(DiffHashedMsg)
 	if !ok || msg.Err != nil {
 		t.Fatalf("computeHashes: %#v", msg)
 	}

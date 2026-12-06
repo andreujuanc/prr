@@ -402,16 +402,22 @@ prr audit --focus=security,correctness --audit-recent=30
 | `Ctrl+S` | Submit the review (AI verdict and summary) to GitHub |
 | `m` | Switch model |
 | `T` | Switch theme |
-| `?` | Help |
+| `F1` | Help, for where you are (works everywhere, also while typing) |
+| `?` | Help (not on the Chat tab, where it is typed) |
+| `F2` | Mouse capture off / on: off lets the terminal select and copy text |
 | `q` / `Ctrl+C` | Quit (`q` not in the AI panel) |
 
 `a`, `A`, `m` and `T` work outside the AI panel.
+
+Mouse: a click focuses the pane under the pointer (on a file list row it also opens that file or folder), the wheel scrolls the pane under the pointer (over the file list it moves the cursor, as `j` / `k` do). Long help and error windows scroll with `j` / `k`, `PgDn` / `PgUp` or the wheel; `Esc` closes them. Errors flashed in the footer (in red) stay up until `Esc` or a few seconds pass.
 
 ### File List
 
 | Key | Action |
 |-----|--------|
 | `j` / `k` | Navigate files |
+| `PgDn` / `PgUp` | Page down / up |
+| `Home` / `End` | First / last row |
 | `Enter` | Open file in the diff / expand directory |
 | `l` / `h` | Expand directory / go to parent |
 | `Space` | Toggle reviewed status |
@@ -425,11 +431,13 @@ prr audit --focus=security,correctness --audit-recent=30
 |-----|--------|
 | `j` / `k` | Move cursor |
 | `G` / `g` | Jump to bottom / top |
-| `Ctrl+D` / `Ctrl+U` | Half-page down / up |
-| `PgDn` / `PgUp` | Page down / up |
+| `Ctrl+D` / `Ctrl+U` | Half-page down / up (also `d` / `u`) |
+| `PgDn` / `PgUp` | Page down / up (also `Ctrl+F` / `f` for down) |
 | `+` / `-` | More / less context lines |
 | `Space` | Toggle reviewed status |
 | `n` / `p` | Next / previous unreviewed |
+| `]` / `[` | Next / previous hunk |
+| `}` / `{` | Next / previous finding (in this file while inline findings are shown, then in the next file) |
 | `c` | Comment on line (`Ctrl+S` posts, `Esc` cancels) |
 | `F` | Toggle inline findings |
 | `b` | Toggle git blame |
@@ -461,9 +469,10 @@ The AI panel has Review, Tasks and Chat tabs. `]` / `[` cycle them once there is
 | Key | Action |
 |-----|--------|
 | `j` / `k` | Navigate tasks |
-| `Enter` | Show task output in the diff pane |
-| `d` | Cancel running task |
+| `Enter` | Show task output in the diff pane (`Esc` there returns) |
+| `d` | Cancel running task (asks first) |
 | `x` | Remove finished task |
+| `Ctrl+O` | Answer a waiting OpenCode permission or question (the footer shows when one waits) |
 
 **Chat tab**
 
@@ -471,7 +480,7 @@ The AI panel has Review, Tasks and Chat tabs. `]` / `[` cycle them once there is
 |-----|--------|
 | `Enter` | Send message |
 | `Esc` | Stop the answer being streamed |
-| `Ctrl+K` | Clear chat history |
+| `Ctrl+K` | Clear chat history (press twice) |
 | `]` / `[` | Next / previous tab (when the input is empty) |
 
 ## Custom Instructions

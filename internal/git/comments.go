@@ -112,23 +112,17 @@ func CreateReviewComment(prNumber, commitSHA, path, body string, line int, side 
 		return nil, fmt.Errorf("failed to marshal comment payload: %v", err)
 	}
 
-	cmd := exec.Command("gh", "api",
+	stdout, err := runGHWrite(payloadBytes, "api",
 		fmt.Sprintf("repos/{owner}/{repo}/pulls/%s/comments", prNumber),
 		"--method", "POST",
 		"--input", "-",
 	)
-	cmd.Stdin = bytes.NewReader(payloadBytes)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("failed to create comment: %v\n%s", err, stderr.String())
+	if err != nil {
+		return nil, fmt.Errorf("failed to create comment: %w", err)
 	}
 
 	var raw ghCommentResponse
-	if err := json.Unmarshal(stdout.Bytes(), &raw); err != nil {
+	if err := json.Unmarshal(stdout, &raw); err != nil {
 		return nil, fmt.Errorf("failed to parse created comment: %v", err)
 	}
 

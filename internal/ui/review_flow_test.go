@@ -12,7 +12,7 @@ import (
 // Returns nil when cmd is nil (a no-op success).
 //
 // The bubbletea program drives Cmds for us in production; tests have to
-// drive them manually. Without this, AIChatDoneMsg's returned cmd (which
+// drive them manually. Without this, AIReviewDoneMsg's returned cmd (which
 // triggers the async review render) silently drops on the floor in tests
 // and the post-render contract goes unverified.
 func runCmd(cmd tea.Cmd) tea.Msg {
@@ -28,7 +28,7 @@ func runCmd(cmd tea.Cmd) tea.Msg {
 // runs through when a PR-level review completes with only deep findings:
 //
 //  1. triggerAIReview (PR-level) → aiPanelTab=tabReview, tracker active
-//  2. AIChatDoneMsg arrives with DeepFindings, no Review (SkipSynthesis)
+//  2. AIReviewDoneMsg arrives with DeepFindings, no Review (SkipSynthesis)
 //  3. The success handler must:
 //     - persist DeepFindings to reviewState
 //     - leave aiPanelTab=tabReview
@@ -39,7 +39,7 @@ func runCmd(cmd tea.Cmd) tea.Msg {
 // Any link in that chain breaks the user-visible behavior.
 func TestPRReviewFlow_SkipSynthesis_PopulatesReviewTab(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
+	m.reviewRunning = true
 	m.aiPanelTab = tabReview
 	m.reviewProgress.Start(defaultReviewPhases())
 
@@ -57,15 +57,15 @@ func TestPRReviewFlow_SkipSynthesis_PopulatesReviewTab(t *testing.T) {
 		},
 	}
 
-	// Step 1: AIChatDoneMsg success arrives.
-	updated, cmd := m.Update(AIChatDoneMsg{
+	// Step 1: AIReviewDoneMsg success arrives.
+	updated, cmd := m.Update(AIReviewDoneMsg{
 		Review:       nil, // SkipSynthesis path
 		DeepFindings: deep,
 	})
 	m = updated.(Model)
 
-	if m.aiStreaming {
-		t.Fatalf("aiStreaming should be false after success done msg")
+	if m.reviewRunning {
+		t.Fatalf("reviewRunning should be false after success done msg")
 	}
 	if m.aiPanelTab != tabReview {
 		t.Fatalf("aiPanelTab = %d, want tabReview (%d)", m.aiPanelTab, tabReview)
@@ -78,11 +78,11 @@ func TestPRReviewFlow_SkipSynthesis_PopulatesReviewTab(t *testing.T) {
 			len(m.reviewState.GetDeepFindings()))
 	}
 
-	// Step 2: drive the Cmd returned from AIChatDoneMsg (which is what
+	// Step 2: drive the Cmd returned from AIReviewDoneMsg (which is what
 	// renderActiveAIView produces — a func that returns ReviewRenderedMsg).
 	msg := runCmd(cmd)
 	if msg == nil {
-		t.Fatalf("AIChatDoneMsg with deep findings should return a non-nil Cmd " +
+		t.Fatalf("AIReviewDoneMsg with deep findings should return a non-nil Cmd " +
 			"to render the review")
 	}
 	rendered, ok := msg.(ReviewRenderedMsg)
@@ -121,12 +121,12 @@ func TestPRReviewFlow_SkipSynthesis_PopulatesReviewTab(t *testing.T) {
 // pre-stamps it to isolate the TUI behavior under the contract.
 func TestPRReviewFlow_NoFindings_LeavesReviewTabActive(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
+	m.reviewRunning = true
 	m.aiPanelTab = tabReview
 	m.reviewProgress.Start(defaultReviewPhases())
 
 	// Simulate the pipeline having stamped LastReview before sending
-	// the AIChatDoneMsg upstream. Without this the test is asserting
+	// the AIReviewDoneMsg upstream. Without this the test is asserting
 	// against a contract the pipeline owns, not the TUI.
 	m.reviewState.SetLastReview(&state.ReviewMeta{
 		Verdict:        "approve",
@@ -135,7 +135,7 @@ func TestPRReviewFlow_NoFindings_LeavesReviewTabActive(t *testing.T) {
 		DismissedCount: 0,
 	})
 
-	updated, cmd := m.Update(AIChatDoneMsg{
+	updated, cmd := m.Update(AIReviewDoneMsg{
 		Review:       nil,
 		DeepFindings: nil,
 	})
@@ -171,12 +171,12 @@ func TestPRReviewFlow_NoFindings_LeavesReviewTabActive(t *testing.T) {
 // and no proof-of-attempt survived in state.
 func TestPRReviewFlow_ErrorStampsLastReview(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
+	m.reviewRunning = true
 	m.aiPanelTab = tabReview
 	m.reviewProgress.Start(defaultReviewPhases())
 	m.reviewProgress.Activate("phase1")
 
-	updated, _ := m.Update(AIChatDoneMsg{Err: errSimulated})
+	updated, _ := m.Update(AIReviewDoneMsg{Err: errSimulated})
 	m = updated.(Model)
 
 	if m.reviewState.LastReview == nil {
@@ -197,7 +197,7 @@ func TestPRReviewFlow_ErrorStampsLastReview(t *testing.T) {
 // stuck on a frozen failure frame with no way to see what was found.
 func TestPRReviewFlow_ErrorWithPersistedFindings(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
+	m.reviewRunning = true
 	m.aiPanelTab = tabReview
 	m.reviewProgress.Start(defaultReviewPhases())
 	m.reviewProgress.Activate("phase1")
@@ -214,7 +214,7 @@ func TestPRReviewFlow_ErrorWithPersistedFindings(t *testing.T) {
 		},
 	})
 
-	updated, cmd := m.Update(AIChatDoneMsg{Err: errSimulated})
+	updated, cmd := m.Update(AIReviewDoneMsg{Err: errSimulated})
 	m = updated.(Model)
 
 	if m.aiPanelTab != tabReview {

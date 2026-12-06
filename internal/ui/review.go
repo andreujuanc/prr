@@ -55,7 +55,8 @@ func (r teaReporter) SynthesisStarted() {
 	r.p.Send(AIReviewSynthesisMsg{})
 }
 func (r teaReporter) Token(token string) {
-	r.p.Send(AIChatDeltaMsg{Token: token})
+	// Dropped: the Review tab shows the phase list, never raw review
+	// tokens, and chat deltas belong to chat runs only.
 }
 
 // reviewBatch represents a group of related files to review together.
@@ -64,9 +65,6 @@ type reviewBatch = review.Batch
 
 // batchFileReview is a thin alias for review.BatchFileReview.
 type batchFileReview = review.BatchFileReview
-
-// checkMark is the symbol shown next to completed batches in the AI panel.
-const checkMark = "\u2713" // ✓
 
 // batchMaxChars re-exports the constant for any local references.
 const batchMaxChars = review.BatchMaxChars
@@ -285,7 +283,7 @@ func streamMultiPassReview(
 			// didn't match headless. The cost is worth the parity.
 		}, reporter)
 		if err != nil {
-			return AIChatDoneMsg{Err: err}
+			return AIReviewDoneMsg{Err: err}
 		}
 
 		// Validate / normalise the structured review the same way
@@ -306,7 +304,7 @@ func streamMultiPassReview(
 			}
 		}
 
-		msg := AIChatDoneMsg{
+		msg := AIReviewDoneMsg{
 			Review:        coreResult.Review,
 			FileFindings:  coreResult.FileFindings,
 			DeepFindings:  coreResult.DeepFindings,
@@ -363,7 +361,7 @@ func runBatchesOnly(
 	findings, fileFindings, err := review.RunBatchesOnly(ctx, client, prMeta, rawDiffs,
 		customInstructions, reviewState, batches, 0, adapter)
 	if err != nil {
-		return AIChatDoneMsg{Err: err}
+		return AIReviewDoneMsg{Err: err}
 	}
 
 	// Check if all batches were cached and review is current
@@ -376,14 +374,14 @@ func runBatchesOnly(
 	}
 	if allCached && reviewState != nil && reviewState.Review != nil && !reviewState.IsReviewStale() {
 		log.Printf("All %d batches cached and review is current — skipping synthesis", len(batches))
-		return AIChatDoneMsg{
+		return AIReviewDoneMsg{
 			Review:       reviewState.Review,
 			FileFindings: fileFindings,
 		}
 	}
 
 	if !synthesize {
-		return AIChatDoneMsg{
+		return AIReviewDoneMsg{
 			Review: &state.AIReview{
 				Findings: findings,
 			},
@@ -463,7 +461,7 @@ func reviewBatchesParallel(
 	var allFindings strings.Builder
 	for i, res := range results {
 		if res.err != nil {
-			return AIChatDoneMsg{Err: fmt.Errorf("batch %d/%d (%s): %w", i+1, len(batches), res.batch.Label, res.err)}
+			return AIReviewDoneMsg{Err: fmt.Errorf("batch %d/%d (%s): %w", i+1, len(batches), res.batch.Label, res.err)}
 		}
 
 		allFindings.WriteString(fmt.Sprintf("### Batch %d: %s\n", i+1, res.batch.Label))
@@ -489,7 +487,7 @@ func reviewBatchesParallel(
 
 	if len(uncachedIndices) == 0 && reviewState != nil && reviewState.Review != nil && !reviewState.IsReviewStale() {
 		log.Printf("All %d batches cached and review is current — skipping synthesis (parallel)", len(batches))
-		return AIChatDoneMsg{
+		return AIReviewDoneMsg{
 			Review:       reviewState.Review,
 			FileFindings: allFileFindings,
 		}
@@ -515,10 +513,10 @@ func runSynthesis(
 
 	synthResult, err := review.RunSynthesis(ctx, client, prMeta, rawDiffs, customInstructions, allFindings, fileFindings, nil, adapter)
 	if err != nil {
-		return AIChatDoneMsg{Err: err}
+		return AIReviewDoneMsg{Err: err}
 	}
 
-	return AIChatDoneMsg{
+	return AIReviewDoneMsg{
 		FullResponse:     synthResult.Review.Summary,
 		Review:           synthResult.Review,
 		StructuredReview: synthResult.Structured,

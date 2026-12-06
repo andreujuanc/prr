@@ -36,6 +36,7 @@ type fileTree struct {
 	offset       int              // scroll offset
 	hideReviewed bool             // when true, reviewed files are hidden
 	actionStatus git.ActionStatus // aggregate actions status for sidebar icon
+	revealed     string           // reviewed file shown despite hideReviewed (a jump target)
 }
 
 // flatEntry is a single visible row in the tree.
@@ -155,7 +156,7 @@ func (ft *fileTree) flatten() {
 func (ft *fileTree) flattenNode(node *treeNode, depth int) {
 	if depth >= 0 {
 		// Skip reviewed files when hideReviewed is on
-		if ft.hideReviewed && !node.isDir && !node.isOverview && !node.isActions && node.status == state.StatusReviewed {
+		if ft.hideReviewed && !node.isDir && !node.isOverview && !node.isActions && node.status == state.StatusReviewed && node.path != ft.revealed {
 			return
 		}
 		// Skip dirs that have no visible descendants
@@ -179,7 +180,7 @@ func (ft *fileTree) hasVisibleDescendants(node *treeNode) bool {
 			if ft.hasVisibleDescendants(child) {
 				return true
 			}
-		} else if child.status != state.StatusReviewed {
+		} else if child.status != state.StatusReviewed || child.path == ft.revealed {
 			return true
 		}
 	}
@@ -238,7 +239,27 @@ func folderStatus(node *treeNode) state.ReviewStatus {
 
 func (ft *fileTree) toggleHideReviewed() {
 	ft.hideReviewed = !ft.hideReviewed
+	ft.revealed = ""
+	ft.refilter()
+}
+
+// refilter re-flattens after the visible set changed (filter toggle or a
+// status change). The cursor stays on the same entry while it is still
+// visible, so the row under it does not silently change; if the entry
+// was hidden, the cursor stays at the same index (the next row).
+func (ft *fileTree) refilter() {
+	var cur *treeNode
+	if ft.cursor >= 0 && ft.cursor < len(ft.flat) {
+		cur = ft.flat[ft.cursor].node
+	}
 	ft.flatten()
+	for i, e := range ft.flat {
+		if cur != nil && e.node == cur {
+			ft.cursor = i
+			ft.ensureVisible()
+			return
+		}
+	}
 	if ft.cursor >= len(ft.flat) {
 		ft.cursor = len(ft.flat) - 1
 	}
@@ -331,19 +352,15 @@ func (ft *fileTree) ensureVisible() {
 	}
 }
 
-// scroll shifts the visible window by delta rows without moving the
-// cursor — matches viewport scroll semantics so wheel events on the
-// file list behave like wheel events on the findings list.
-func (ft *fileTree) scroll(delta int) {
-	maxOffset := max(len(ft.flat)-ft.height, 0)
-	newOffset := ft.offset + delta
-	if newOffset < 0 {
-		newOffset = 0
+// moveBy moves the cursor delta rows, clamped to the first and last
+// row, and scrolls it into view: the wheel moves it a few rows,
+// PgUp/PgDn a page, Home/End to the ends.
+func (ft *fileTree) moveBy(delta int) {
+	if len(ft.flat) == 0 {
+		return
 	}
-	if newOffset > maxOffset {
-		newOffset = maxOffset
-	}
-	ft.offset = newOffset
+	ft.cursor = min(max(ft.cursor+delta, 0), len(ft.flat)-1)
+	ft.ensureVisible()
 }
 
 // ── Render ──────────────────────────────────────────────────────────────
@@ -462,8 +479,9 @@ func (ft *fileTree) View() string {
 }
 
 // selectByPath moves the cursor to the file entry matching path.
-// If the file is inside a collapsed directory, parent dirs are expanded
-// and the tree is re-flattened. Returns true if the path was found.
+// If the file is inside a collapsed directory, its parent dirs are
+// expanded; if hideReviewed hides it, it is revealed until the filter is
+// toggled or another file is revealed. Returns true if the path was found.
 func (ft *fileTree) selectByPath(path string) bool {
 	// First try finding it in the current flat list.
 	for i, entry := range ft.flat {
@@ -474,8 +492,15 @@ func (ft *fileTree) selectByPath(path string) bool {
 		}
 	}
 
-	// Not visible — expand all directories and re-flatten, then search.
-	expandAll(ft.root)
+	// Not visible — expand its parent dirs, reveal it, re-flatten, search.
+	n := ft.findNode(path)
+	if n == nil {
+		return false
+	}
+	expandTo(ft.root, path)
+	if ft.hideReviewed && n.status == state.StatusReviewed {
+		ft.revealed = path
+	}
 	ft.flatten()
 
 	for i, entry := range ft.flat {
@@ -489,14 +514,135 @@ func (ft *fileTree) selectByPath(path string) bool {
 	return false
 }
 
-// expandAll recursively expands all directory nodes.
-func expandAll(node *treeNode) {
-	if node.isDir {
-		node.expanded = true
-		for _, child := range node.children {
-			expandAll(child)
+// expandTo expands every directory on the way to the file at path and
+// reports whether that file is under node.
+func expandTo(node *treeNode, path string) bool {
+	for _, child := range node.children {
+		if child.isDir {
+			if expandTo(child, path) {
+				child.expanded = true
+				return true
+			}
+		} else if child.path == path {
+			return true
 		}
 	}
+	return false
+}
+
+// walk visits every node under the root in display order, whether or not
+// it is visible. key is a stable identity across rebuilds: the path for a
+// file, "dir:" plus the full directory path for a directory.
+func (ft *fileTree) walk(fn func(n *treeNode, key string)) {
+	var visit func(n *treeNode, prefix string)
+	visit = func(n *treeNode, prefix string) {
+		for _, child := range n.children {
+			if child.isDir {
+				dir := prefix + child.name + "/"
+				fn(child, "dir:"+dir)
+				visit(child, dir)
+			} else {
+				fn(child, child.path)
+			}
+		}
+	}
+	if ft.root != nil {
+		visit(ft.root, "")
+	}
+}
+
+// findNode returns the file node for path, visible or not.
+func (ft *fileTree) findNode(path string) *treeNode {
+	var found *treeNode
+	ft.walk(func(n *treeNode, _ string) {
+		if found == nil && !n.isDir && n.path == path {
+			found = n
+		}
+	})
+	return found
+}
+
+// files returns every file node in display order, including files in
+// collapsed directories and files hidden by hideReviewed.
+func (ft *fileTree) files() []*treeNode {
+	var out []*treeNode
+	ft.walk(func(n *treeNode, _ string) {
+		if !n.isDir {
+			out = append(out, n)
+		}
+	})
+	return out
+}
+
+// treeView is the part of a fileTree the user shaped (cursor, scroll,
+// collapsed dirs, filter) plus the Actions status: everything a rebuild
+// from the file list would otherwise reset.
+type treeView struct {
+	cursorKey    string
+	cursor       int
+	offset       int
+	collapsed    map[string]bool
+	hideReviewed bool
+	revealed     string
+	actionStatus git.ActionStatus
+}
+
+// entryKey is the stable identity of a flat entry (see walk).
+func entryKey(e flatEntry, keys map[*treeNode]string) string {
+	switch {
+	case e.node.isOverview:
+		return "overview"
+	case e.node.isActions:
+		return "actions"
+	}
+	return keys[e.node]
+}
+
+func (ft *fileTree) saveView() treeView {
+	v := treeView{
+		cursor:       ft.cursor,
+		offset:       ft.offset,
+		collapsed:    map[string]bool{},
+		hideReviewed: ft.hideReviewed,
+		revealed:     ft.revealed,
+		actionStatus: ft.actionStatus,
+	}
+	keys := map[*treeNode]string{}
+	ft.walk(func(n *treeNode, key string) {
+		keys[n] = key
+		if n.isDir && !n.expanded {
+			v.collapsed[key] = true
+		}
+	})
+	if ft.cursor >= 0 && ft.cursor < len(ft.flat) {
+		v.cursorKey = entryKey(ft.flat[ft.cursor], keys)
+	}
+	return v
+}
+
+// restoreView applies v to a freshly built tree. The cursor goes back to
+// the same entry if it still exists, else to the same row index.
+func (ft *fileTree) restoreView(v treeView) {
+	ft.hideReviewed = v.hideReviewed
+	ft.revealed = v.revealed
+	ft.actionStatus = v.actionStatus
+	keys := map[*treeNode]string{}
+	ft.walk(func(n *treeNode, key string) {
+		keys[n] = key
+		if n.isDir && v.collapsed[key] {
+			n.expanded = false
+		}
+	})
+	ft.flatten()
+	ft.cursor = max(min(v.cursor, len(ft.flat)-1), 0)
+	for i, e := range ft.flat {
+		if v.cursorKey != "" && entryKey(e, keys) == v.cursorKey {
+			ft.cursor = i
+			break
+		}
+	}
+	ft.offset = v.offset
+	ft.ensureVisible()
 }
 
 // maxContentWidth returns the widest line needed to display all entries

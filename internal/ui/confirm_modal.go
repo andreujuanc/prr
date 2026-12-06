@@ -23,6 +23,9 @@ const (
 	confirmPipe                                    // pipe finding to external process
 	confirmFixWithOpenCode                         // fix finding with OpenCode agent
 	confirmDeleteCorruptState                      // state JSON unparseable → delete and start fresh
+	confirmCancelTask                              // cancel a running OpenCode task
+	confirmReReview                                // discard the review and re-run the full PR review
+	confirmQuit                                    // quit while work is still running
 )
 
 // confirmModal holds the state of a confirmation overlay.
@@ -32,6 +35,8 @@ type confirmModal struct {
 	findings []state.ReviewFinding // for batch review
 	plan     review.PostPlan       // for batch review: findings laid out, shown and posted
 	target   *pipe.Target          // for pipe actions
+	task     *Task                 // for confirmCancelTask
+	running  []string              // for confirmQuit: what is still running
 	// For confirmDeleteCorruptState: the absolute path of the
 	// unparseable file and the error explaining why we couldn't load
 	// it. Kept on the overlay so the modal can show both to the user
@@ -40,11 +45,12 @@ type confirmModal struct {
 	stateErr  error
 }
 
-// newBatchReviewModal asks to post every finding of the Review tab as
-// one GitHub review. The plan is computed once here, not per redraw;
-// Enter posts exactly what the modal shows (see executeConfirmAction).
+// newBatchReviewModal asks to post every finding of the Review tab not
+// yet posted this session as one GitHub review. The plan is computed
+// once here, not per redraw; Enter posts exactly what the modal shows
+// (see executeConfirmAction).
 func (m *Model) newBatchReviewModal() *confirmModal {
-	findings := append([]state.ReviewFinding{}, m.reviewFindings...)
+	findings := m.unpostedFindings(m.reviewFindings)
 	return &confirmModal{
 		action:   confirmBatchReview,
 		findings: findings,
@@ -175,6 +181,26 @@ func (m *Model) renderConfirmModal() (string, bool) {
 		b.WriteString(styleTextSecondary.Render("  Delete this file and start fresh?") + "\n")
 		b.WriteString(styleTextMuted.Render("  Cached findings, briefs, and reviews for this PR will be lost.") + "\n\n")
 		b.WriteString(styleTextMuted.Render("[Enter] Delete   [Esc] Quit"))
+
+	case confirmCancelTask:
+		b.WriteString(styleAccentBlueBold.Render("Cancel task?") + "\n\n")
+		b.WriteString(styleTextPrimary.Render("  "+modal.task.Title) + "\n\n")
+		b.WriteString(styleTextMuted.Render("[Enter] Cancel task   [Esc] Keep running"))
+
+	case confirmReReview:
+		b.WriteString(styleAccentBlueBold.Render("Discard the current review and re-run the full PR review?") + "\n\n")
+		b.WriteString(styleTextMuted.Render("[Enter] Re-run   [Esc] Cancel"))
+
+	case confirmQuit:
+		things := "things"
+		if len(modal.running) == 1 {
+			things = "thing"
+		}
+		b.WriteString(styleAccentBlueBold.Render(fmt.Sprintf("%d %s still running — quit anyway?", len(modal.running), things)) + "\n\n")
+		for _, r := range modal.running {
+			b.WriteString(styleTextSecondary.Render("  "+r) + "\n")
+		}
+		b.WriteString("\n" + styleTextMuted.Render("[Enter] Quit   [Esc] Keep working"))
 	}
 
 	if b.Len() == 0 {

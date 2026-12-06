@@ -75,6 +75,12 @@ var ReviewSynthesisPrompt string
 //go:embed prompts/chat.md
 var ChatPrompt string
 
+// ChatFilePrompt is appended to ChatPrompt for questions typed in a
+// file's chat, so they get answers rather than a review.
+//
+//go:embed prompts/chat_file.md
+var ChatFilePrompt string
+
 // ReviewIndividualPrompt is the base system prompt for individual AOI deep review.
 // Composed with mode preamble, project context, AOI details, and categories at runtime.
 // Contains a {{REVIEW_COMMON}} placeholder for the shared defenses /

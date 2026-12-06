@@ -10,6 +10,63 @@ import (
 	"github.com/andreujuanc/prr/internal/opencode"
 )
 
+// ── Prompt queue ────────────────────────────────────────────────────────
+
+// taskPrompt is a queued OpenCode request: a permission or a question.
+// Tasks can ask while another prompt is open or while the user types,
+// so requests wait in m.taskPrompts instead of replacing the open one
+// or grabbing keys meant for an input.
+type taskPrompt struct {
+	permission *permissionModal
+	question   *questionModal
+}
+
+// userTyping reports whether keys go to a text input: the comment box,
+// or the chat input (the AI panel focused on the Chat tab, the per-file
+// and PR chats alike). A prompt opened then would take the next key.
+func (m *Model) userTyping() bool {
+	return m.commenting || (m.focusedPane == PaneChat && m.aiPanelTab == tabChat)
+}
+
+// otherModalOpen reports whether a modal or screen other than a prompt
+// is up. A prompt opened then would sit under it (help, pickers, error)
+// or take the keys meant for it (confirm, action menu).
+func (m *Model) otherModalOpen() bool {
+	return m.loading || m.showPRPicker || m.showHelp || m.showModelPicker ||
+		m.showSubmitReview || m.showThemePicker || m.errorMsg != "" ||
+		m.confirmOverlay != nil || m.actionMenuOverlay != nil
+}
+
+// openNextPrompt shows the oldest queued prompt unless one is open.
+func (m *Model) openNextPrompt() {
+	if m.permissionOverlay != nil || m.questionOverlay != nil || len(m.taskPrompts) == 0 {
+		return
+	}
+	p := m.taskPrompts[0]
+	m.taskPrompts = m.taskPrompts[1:]
+	m.permissionOverlay = p.permission
+	m.questionOverlay = p.question
+}
+
+// dropTaskPrompts discards the prompts of a finished task, the open one
+// included: its session is gone, so an answer would go nowhere.
+func (m *Model) dropTaskPrompts(taskID int) {
+	if m.permissionOverlay != nil && m.permissionOverlay.taskID == taskID {
+		m.permissionOverlay = nil
+	}
+	if m.questionOverlay != nil && m.questionOverlay.taskID == taskID {
+		m.questionOverlay = nil
+	}
+	var kept []taskPrompt
+	for _, p := range m.taskPrompts {
+		if (p.permission != nil && p.permission.taskID == taskID) || (p.question != nil && p.question.taskID == taskID) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	m.taskPrompts = kept
+}
+
 // ── Permission overlay ──────────────────────────────────────────────────
 
 // permissionModal holds the state of a tool permission approval overlay.
