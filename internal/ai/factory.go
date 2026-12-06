@@ -2,7 +2,10 @@ package ai
 
 import (
 	"fmt"
+	"log"
 	"time"
+
+	"github.com/andreujuanc/prr/internal/git"
 )
 
 // DefaultRequestTimeout is the per-HTTP-call deadline applied to every
@@ -129,10 +132,18 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		if cfg.Effort != "" && !ValidClaudeCodeEffort(cfg.Effort) {
 			return nil, fmt.Errorf("claude-code: invalid effort %q (expected low, medium, high, xhigh or max)", cfg.Effort)
 		}
+		// Run claude in the repo root: the PR context and the native-tools
+		// prompt point it at this repository's refs, so it must not depend
+		// on the subdirectory prr was started from.
+		workDir, err := git.RepoRoot()
+		if err != nil {
+			log.Printf("claude-code: no repo root, running in the current directory: %v", err)
+		}
 		return &ClaudeCodeProvider{
 			Model:    cfg.ModelID,
 			Effort:   cfg.Effort,
 			MaxTurns: cfg.MaxTurns,
+			WorkDir:  workDir,
 		}, nil
 
 	case "copilot-cli":

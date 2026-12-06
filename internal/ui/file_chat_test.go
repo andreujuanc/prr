@@ -114,7 +114,7 @@ func checkPRContextOnce(t *testing.T, sent string, turn int, step string) {
 		"PR context heading": "## PR Context",
 		"PR number/title":    "PR #999: Test PR",
 		"PR description":     "Test description",
-		"base → head":        "Base: main → Head: feature/test",
+		"base → head":        "Base: origin/main → Head: origin/feature/test",
 		"PR brief":           fileChatBrief,
 	}
 	for what, s := range once {

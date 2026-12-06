@@ -91,16 +91,31 @@ func TestResolveTools_HarnessInjectsToolBlock(t *testing.T) {
 	}
 }
 
-// TestResolveTools_ClaudeCodeEmptySub verifies the negative case:
-// {{TOOLS}} disappears cleanly for Claude Code, with no orphaned heading.
-func TestResolveTools_ClaudeCodeEmptySub(t *testing.T) {
+// TestResolveTools_OwnLoopInjectsNativeBlock: providers with their own
+// tool loop get no prr tool names, but must be told how to reach the PR
+// in the local checkout. With an empty substitution, Claude Code could
+// not find the PR's code (the checkout may be on another branch) and
+// cloned the repo instead.
+func TestResolveTools_OwnLoopInjectsNativeBlock(t *testing.T) {
 	claude := fakeProvider{runsOwnLoop: true}
 	resolved := ResolveTools("before\n{{TOOLS}}\nafter\n", claude)
-	if strings.Contains(resolved, "## Tools") {
-		t.Errorf("claude-code resolve left orphaned heading; got:\n%s", resolved)
+	if strings.Contains(resolved, "read_file") || strings.Contains(resolved, "## Tools available") {
+		t.Errorf("own-loop resolve got the prr tool block; got:\n%s", resolved)
 	}
-	if strings.Contains(resolved, "read_file") {
-		t.Errorf("claude-code resolve leaked tool name; got:\n%s", resolved)
+	for _, want := range []string{
+		"origin/",            // where the PR lives
+		"git show <head>:",   // read a file at the PR head
+		"git diff <base>...", // the PR diff
+		"gh pr view <N> --comments",
+		"gh api repos/{owner}/{repo}/pulls/<N>/comments",
+		"Never clone",
+	} {
+		if !strings.Contains(resolved, want) {
+			t.Errorf("own-loop resolve missing %q; got:\n%s", want, resolved)
+		}
+	}
+	if !strings.HasPrefix(resolved, "before\n") || !strings.HasSuffix(resolved, "\nafter\n") {
+		t.Errorf("own-loop resolve damaged the surrounding prompt; got:\n%s", resolved)
 	}
 }
 
@@ -170,7 +185,7 @@ func TestResolveToolsForClient_AgentWithClaudeCodeProvider(t *testing.T) {
 	if strings.Contains(resolved, "{{TOOLS}}") {
 		t.Errorf("ResolveToolsForClient left placeholder for Claude Code; got:\n%s", resolved)
 	}
-	// Claude Code branch substitutes with empty string — and we have
+	// Claude Code branch substitutes the native-tools block — and we have
 	// a leak-prevention test elsewhere that checks no prr tool names
 	// reach this branch. Here we just confirm the placeholder is gone.
 }

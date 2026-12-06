@@ -8,9 +8,12 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/andreujuanc/prr/internal/git"
 )
 
 // ── Stream parsing ──────────────────────────────────────────────────────
@@ -312,7 +315,7 @@ func TestBuildArgs_IncludesReadOnlyEnforcement(t *testing.T) {
 		"--output-format stream-json",
 		"--input-format text",
 		"--verbose",
-		"--permission-mode bypassPermissions",
+		"--permission-mode dontAsk",
 		"--allowed-tools",
 		"--disallowed-tools",
 		"Edit Write NotebookEdit",
@@ -362,12 +365,138 @@ func TestBuildArgs_IncludesReadOnlyEnforcement(t *testing.T) {
 		"Bash(gh pr edit",
 		"Bash(gh pr comment",
 		"Bash(gh auth",
-		"Bash(gh api ",
 	}
 	for _, p := range mustNotHaveGh {
 		if strings.Contains(args, p) {
 			t.Errorf("buildArgs unexpectedly allows write-capable gh pattern starting %q\nfull: %s", p, args)
 		}
+	}
+}
+
+// TestBuildArgs_PermissionModeEnforcesAllowlist pins the mode that makes
+// claudeCodeAllowedTools mean anything. Under bypassPermissions the
+// allowlist is ignored and Claude Code ran whatever it liked — a file
+// chat question made it `git clone` the repo. dontAsk denies unapproved
+// calls instead of prompting, so -p runs never hang on a prompt either.
+func TestBuildArgs_PermissionModeEnforcesAllowlist(t *testing.T) {
+	args := (&ClaudeCodeProvider{}).buildArgs()
+	var modes []string
+	for i, a := range args {
+		if a == "--permission-mode" && i+1 < len(args) {
+			modes = append(modes, args[i+1])
+		}
+		if a == "--dangerously-skip-permissions" || a == "bypassPermissions" {
+			t.Errorf("buildArgs contains %q, which ignores the allowlist\nfull: %q", a, args)
+		}
+	}
+	if len(modes) != 1 || modes[0] != "dontAsk" {
+		t.Errorf("--permission-mode values = %q, want exactly [dontAsk]", modes)
+	}
+}
+
+// TestClaudeCodeAllowedTools_GhAPIReadOnly: the native-tools prompt sends
+// Claude to `gh api repos/{owner}/{repo}/pulls/<N>/comments` for inline
+// review comments, so that call must be allowed — and nothing that lets
+// gh api write. A trailing `*` would let -X POST / -f be appended, and
+// since a mid-pattern `*` matches spaces too, the write flags must also
+// be denied outright.
+func TestClaudeCodeAllowedTools_GhAPIReadOnly(t *testing.T) {
+	has := func(list []string, s string) bool {
+		for _, p := range list {
+			if p == s {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{
+		"Bash(gh api repos/*/pulls/*/comments)",
+		"Bash(gh api --paginate repos/*/pulls/*/comments)",
+	} {
+		if !has(claudeCodeAllowedTools, want) {
+			t.Errorf("allowlist missing %q", want)
+		}
+	}
+	for _, p := range claudeCodeAllowedTools {
+		if strings.HasPrefix(p, "Bash(gh api") && strings.HasSuffix(p, "*)") {
+			t.Errorf("allowlist has gh api pattern %q with a trailing wildcard: write flags could be appended", p)
+		}
+	}
+	for _, flag := range []string{"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"} {
+		if want := "Bash(gh api * " + flag + "*)"; !has(claudeCodeDisallowedTools, want) {
+			t.Errorf("gh api write flag %s is not denied (want %q)", flag, want)
+		}
+	}
+}
+
+// TestClaudeCodeAllowedTools_CoverNativeToolsPrompt: every command shape
+// prompts/tools_native.md tells Claude to run must be allowed, or under
+// dontAsk the call is denied and Claude is left guessing again.
+func TestClaudeCodeAllowedTools_CoverNativeToolsPrompt(t *testing.T) {
+	for _, want := range []string{
+		"Bash(git show *)", // git show origin/<head>:<path>
+		"Bash(git diff *)", // git diff origin/<base>...origin/<head> -- <path>
+		"Bash(git grep *)", // git grep <pattern> origin/<head>
+		"Bash(gh pr view *)",
+	} {
+		found := false
+		for _, p := range claudeCodeAllowedTools {
+			found = found || p == want
+		}
+		if !found {
+			t.Errorf("allowlist missing %q, which tools_native.md relies on", want)
+		}
+	}
+}
+
+// TestStreamChat_RunsInWorkDir: claude must run in the repo root
+// (WorkDir), not wherever prr was started, so its git/gh commands see
+// the PR's repository and the origin/ refs the PR context names.
+func TestStreamChat_RunsInWorkDir(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "fake-claude")
+	script := "#!/bin/sh\ncat >/dev/null\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\"}\\n' \"$(pwd -P)\"\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := &ClaudeCodeProvider{BinaryPath: bin, WorkDir: dir}
+	resp, err := c.Chat(context.Background(), ChatRequest{
+		Messages: []ProviderMessage{{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	want, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	for _, b := range resp.Content {
+		if tb, ok := b.(TextBlock); ok {
+			got += tb.Text
+		}
+	}
+	if got != want {
+		t.Errorf("claude ran in %q, want WorkDir %q", got, want)
+	}
+}
+
+// TestNewProvider_ClaudeCodeWorkDirIsRepoRoot: the factory, the only
+// place the provider is built, must wire WorkDir to the repo root.
+func TestNewProvider_ClaudeCodeWorkDirIsRepoRoot(t *testing.T) {
+	if !DetectClaudeCode() {
+		t.Skip("claude CLI not on PATH; NewProvider refuses to build claude-code without it")
+	}
+	root, err := git.RepoRoot()
+	if err != nil {
+		t.Skipf("not in a git repo: %v", err)
+	}
+	p, err := NewProvider(ProviderConfig{ProviderName: "claude-code", ModelID: "haiku"})
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	if got := p.(*ClaudeCodeProvider).WorkDir; got != root {
+		t.Errorf("WorkDir = %q, want repo root %q", got, root)
 	}
 }
 
@@ -483,6 +612,7 @@ func TestStreamChat_WaitErrorAfterEventDone_IsLoggedNotSurfaced(t *testing.T) {
 func TestSpawnClaudeCode_StartFailureReturnsError(t *testing.T) {
 	stdout, wait, err := spawnClaudeCode(
 		context.Background(),
+		"",
 		[]string{"/nonexistent/claude-binary-for-tests"},
 		"prompt",
 	)
@@ -501,7 +631,7 @@ func TestSpawnClaudeCode_StartFailureReturnsError(t *testing.T) {
 }
 
 func TestSpawnClaudeCode_EmptyArgs(t *testing.T) {
-	stdout, wait, err := spawnClaudeCode(context.Background(), nil, "prompt")
+	stdout, wait, err := spawnClaudeCode(context.Background(), "", nil, "prompt")
 	if err == nil {
 		t.Fatal("expected error for empty args, got nil")
 	}
