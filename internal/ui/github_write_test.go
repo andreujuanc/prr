@@ -208,6 +208,7 @@ func TestPostedFindings_NotPostedTwice(t *testing.T) {
 	m := newTestModel(t)
 	posted := state.ReviewFinding{Severity: "high", Title: "posted", File: "cmd/main.go", Line: 2}
 	other := state.ReviewFinding{Severity: "medium", Title: "other", File: "cmd/main.go", Line: 1}
+	m.reviewState.Review = &state.AIReview{Summary: "done"} // the findings come from a review
 	m.reviewFindings = []state.ReviewFinding{posted, other}
 	m.focusedPane = PaneChat
 	m.aiPanelTab = tabReview
