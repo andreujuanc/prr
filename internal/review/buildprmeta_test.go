@@ -11,6 +11,9 @@ import (
 // Both `prr review` and the TUI's `a` keystroke must produce this
 // exact string — divergent metadata changes prompt content, which
 // changes model output, which makes the two paths non-equivalent.
+// Base/Head must be the origin/ refs prr fetches, not bare branch
+// names: Claude Code reads the PR through them, and with bare names it
+// could not find the PR in the local checkout and cloned the repo.
 func TestBuildPRMeta_StableShape(t *testing.T) {
 	pr := &git.PullRequest{
 		Number:      42,
@@ -22,7 +25,7 @@ func TestBuildPRMeta_StableShape(t *testing.T) {
 
 	want := "PR #42: Fix the thing\n" +
 		"Description:\nLorem ipsum.\n" +
-		"Base: main → Head: feature/fix\n\n"
+		"Base: origin/main → Head: origin/feature/fix\n\n"
 
 	if got := BuildPRMeta(pr); got != want {
 		t.Fatalf("BuildPRMeta diverged.\n got: %q\nwant: %q", got, want)

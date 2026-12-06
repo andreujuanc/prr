@@ -11,20 +11,30 @@ import (
 // toolsBlock is the canonical "Tools available" section injected into
 // any prompt containing the {{TOOLS}} placeholder when the provider
 // drives prr's tool loop. Providers that run their own internal tool
-// loop (e.g. Claude Code) get an empty substitution — their native
-// tools are used instead. See ResolveTools.
+// loop (e.g. Claude Code) get nativeToolsBlock instead. See ResolveTools.
 //
 //go:embed prompts/tools.md
 var toolsBlock string
+
+// nativeToolsBlock replaces {{TOOLS}} for providers that run their own
+// tool loop. They have no prr tools, only their native ones, and their
+// working directory is the local checkout, which may be on another
+// branch than the PR: without being told the PR lives at the
+// `origin/...` refs from the PR context, Claude Code went looking for
+// the code elsewhere and cloned the repo. Kept short: it is resent on
+// every call.
+//
+//go:embed prompts/tools_native.md
+var nativeToolsBlock string
 
 // toolsPlaceholder marks where the canonical tool listing goes in each
 // prompt. Must appear on its own line — the surrounding heading and
 // intro line live inside tools.md, not in the consuming prompts.
 const toolsPlaceholder = "{{TOOLS}}"
 
-// ResolveTools substitutes {{TOOLS}} in a prompt. When the provider
-// runs its own internal tool loop, the placeholder is replaced with an
-// empty string. Otherwise the canonical tool block is injected.
+// ResolveTools substitutes {{TOOLS}} in a prompt: the canonical prr
+// tool block for providers that drive prr's tool loop, the native-tools
+// block for providers that run their own.
 //
 // Idempotent — calling on an already-resolved string is a no-op
 // (no placeholders left to substitute).
@@ -32,7 +42,7 @@ func ResolveTools(raw string, p Provider) string {
 	if p == nil || !p.Capabilities().RunsOwnToolLoop {
 		return strings.ReplaceAll(raw, toolsPlaceholder, strings.TrimRight(toolsBlock, "\n"))
 	}
-	return strings.ReplaceAll(raw, toolsPlaceholder, "")
+	return strings.ReplaceAll(raw, toolsPlaceholder, strings.TrimRight(nativeToolsBlock, "\n"))
 }
 
 // ResolveToolsForClient resolves {{TOOLS}} against the client's

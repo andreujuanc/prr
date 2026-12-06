@@ -150,7 +150,7 @@ Picking a model with `m` in the TUI also saves it here. `PRR_REVIEW_MODEL` and `
 
 If you have the [`claude` CLI](https://docs.claude.com/claude-code) installed and signed in, prr detects it and needs no API key in `config.json`. Auth is handled by Claude Code itself (subscription, OAuth, or `ANTHROPIC_API_KEY`), which is useful in environments where you can't easily set an Anthropic API key (e.g. Claude Enterprise). The model ID is passed to `claude -p --model` as is.
 
-The provider runs `claude -p` per request with a curated read-only toolset (`Read`, `Grep`, `Glob`, plus specific read-only `git` subcommands) and `--permission-mode bypassPermissions`, so it never edits files and never prompts for permission.
+The provider runs `claude -p` per request in the repository root with a curated read-only toolset (`Read`, `Grep`, `Glob`, plus specific read-only `git` and `gh` subcommands) and `--permission-mode dontAsk`: any other tool call is denied rather than prompted for, so it does not edit files, clone, push or wait on a permission prompt. Allow rules in your own Claude Code settings still apply.
 
 #### Reasoning effort per model slot
 

@@ -66,12 +66,21 @@ func ClaudeCodeBinaryPath() string {
 
 // ── Read-only tool allowlist ────────────────────────────────────────────
 //
-// Patterns are passed verbatim to `claude --allowed-tools`. We deliberately
-// list specific subcommands rather than blanket patterns like
-// `Bash(git *)` or `Bash(gh *)` — those would permit destructive
+// Patterns are passed verbatim to `claude --allowed-tools`. They are
+// enforced because buildArgs runs Claude Code in `dontAsk` permission
+// mode: a tool call that no allow rule (or Claude Code's built-in
+// read-only set) approves is denied, never prompted for. Under
+// `bypassPermissions`, which prr used before, this list was a no-op and
+// everything but claudeCodeDisallowedTools ran — git clone, git push,
+// gh pr merge, rm.
+//
+// We deliberately list specific subcommands rather than blanket patterns
+// like `Bash(git *)` or `Bash(gh *)` — those would permit destructive
 // operations (push, commit, reset, pull, rebase, stash for git; close,
-// merge, edit, comment for gh). Edit/Write/NotebookEdit are also
-// explicitly denied via claudeCodeDisallowedTools.
+// merge, edit, comment for gh). A `*` matches any text, spaces included,
+// so a subcommand pattern still allows any arguments: this is a guard
+// against the model wandering off, not a sandbox. Allow rules from the
+// user's own Claude Code settings also still apply.
 
 var claudeCodeAllowedTools = []string{
 	"Read", "Grep", "Glob",
@@ -108,6 +117,13 @@ var claudeCodeAllowedTools = []string{
 	"Bash(gh repo view *)",
 	"Bash(gh search *)",
 
+	// A PR's inline review comments, which `gh pr view --comments`
+	// does not show. No trailing `*`, so flags cannot be appended —
+	// but a `*` mid-pattern also matches spaces, so
+	// claudeCodeDisallowedTools denies gh api's write flags too.
+	"Bash(gh api repos/*/pulls/*/comments)",
+	"Bash(gh api --paginate repos/*/pulls/*/comments)",
+
 	// Read-only utilities.
 	"Bash(rg *)",
 	"Bash(grep *)",
@@ -120,8 +136,21 @@ var claudeCodeAllowedTools = []string{
 	"Bash(file *)",
 }
 
+// claudeCodeDisallowedTools wins over every allow rule.
 var claudeCodeDisallowedTools = []string{
 	"Edit", "Write", "NotebookEdit",
+
+	// gh api's request-method and body flags. The gh api allow rules
+	// have a `*` mid-pattern, which matches any text: without these,
+	// `gh api repos/o/r/pulls/comments/1 -X PATCH -f body=x/comments`
+	// would match them and edit a comment.
+	"Bash(gh api * -X*)",
+	"Bash(gh api * --method*)",
+	"Bash(gh api * -f*)",
+	"Bash(gh api * -F*)",
+	"Bash(gh api * --field*)",
+	"Bash(gh api * --raw-field*)",
+	"Bash(gh api * --input*)",
 }
 
 // claudeCodeAppendSystemPrompt is added to every claude -p invocation via
@@ -210,8 +239,10 @@ type ClaudeCodeProvider struct {
 	// (useful for tests). Empty means "use whatever DetectClaudeCode found".
 	BinaryPath string
 
-	// WorkDir is the directory passed via --add-dir. Empty means "do not
-	// pass --add-dir" (Claude Code defaults to its cwd).
+	// WorkDir is the working directory of the claude subprocess: the
+	// repository root, so its tools and git/gh commands run in the PR's
+	// repository whatever directory prr was started from (NewProvider
+	// sets it). Empty means prr's own working directory.
 	WorkDir string
 
 	// MaxTurns caps how many turns Claude Code's internal tool loop may
@@ -228,7 +259,8 @@ type ClaudeCodeProvider struct {
 	ExtraArgs []string
 
 	// Spawner is the function used to start the subprocess. Tests
-	// override this to run a fake binary. Defaults to spawnClaudeCode.
+	// override this to run a fake binary. Defaults to spawnClaudeCode in
+	// WorkDir.
 	Spawner func(ctx context.Context, args []string, stdin string) (io.ReadCloser, func() error, error)
 }
 
@@ -313,7 +345,10 @@ func (c *ClaudeCodeProvider) buildArgs() []string {
 		"--output-format", "stream-json",
 		"--input-format", "text",
 		"--verbose",
-		"--permission-mode", "bypassPermissions",
+		// dontAsk denies any tool call claudeCodeAllowedTools does not
+		// approve, instead of prompting (nobody can answer in -p mode).
+		// Never bypassPermissions: it ignores the allowlist.
+		"--permission-mode", "dontAsk",
 		"--allowed-tools", strings.Join(claudeCodeAllowedTools, " "),
 		"--disallowed-tools", strings.Join(claudeCodeDisallowedTools, " "),
 		"--no-session-persistence",
@@ -322,9 +357,6 @@ func (c *ClaudeCodeProvider) buildArgs() []string {
 	}
 	if c.Model != "" {
 		args = append(args, "--model", c.Model)
-	}
-	if c.WorkDir != "" {
-		args = append(args, "--add-dir", c.WorkDir)
 	}
 	// Claude Code's --effort flag (low | medium | high | xhigh | max)
 	// controls reasoning depth. PRR_CLAUDE_EFFORT overrides everything,
@@ -382,11 +414,12 @@ func (c *ClaudeCodeProvider) buildArgs() []string {
 //
 // If any step after a pipe is created fails, the already-opened pipe(s)
 // are closed before returning so we don't leak file descriptors.
-func spawnClaudeCode(ctx context.Context, args []string, stdin string) (io.ReadCloser, func() error, error) {
+func spawnClaudeCode(ctx context.Context, dir string, args []string, stdin string) (io.ReadCloser, func() error, error) {
 	if len(args) == 0 {
 		return nil, nil, fmt.Errorf("claude-code: empty args")
 	}
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Dir = dir // "" runs in prr's working directory
 	// cmd.Env left nil — exec.Cmd inherits the parent process environment
 	// by default, which is what we want so claude can read its keychain /
 	// ANTHROPIC_API_KEY / HOME / PATH.
@@ -505,7 +538,9 @@ func (c *ClaudeCodeProvider) StreamChat(ctx context.Context, req ChatRequest) (<
 
 	spawn := c.Spawner
 	if spawn == nil {
-		spawn = spawnClaudeCode
+		spawn = func(ctx context.Context, args []string, stdin string) (io.ReadCloser, func() error, error) {
+			return spawnClaudeCode(ctx, c.WorkDir, args, stdin)
+		}
 	}
 
 	stdout, wait, err := spawn(ctx, args, prompt)

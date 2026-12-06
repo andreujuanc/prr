@@ -131,8 +131,13 @@ type PRReviewResult struct {
 //	PR #N: <title>
 //	Description:
 //	<body, when non-empty>
-//	Base: <base ref> → Head: <head ref>
+//	Base: origin/<base branch> → Head: origin/<head branch>
 //	<blank>
+//
+// Base and Head are the git refs prr fetches the PR into (git.FetchRefs),
+// not the bare branch names: providers with their own tool loop read the
+// PR through them (prompts/tools_native.md), and the local checkout may
+// be on another branch.
 //
 // Safe to call with a nil PR — returns empty string.
 func BuildPRMeta(pr *git.PullRequest) string {
@@ -144,7 +149,7 @@ func BuildPRMeta(pr *git.PullRequest) string {
 	if pr.Body != "" {
 		meta.WriteString(fmt.Sprintf("Description:\n%s\n", pr.Body))
 	}
-	meta.WriteString(fmt.Sprintf("Base: %s → Head: %s\n\n", pr.BaseRefName, pr.HeadRefName))
+	meta.WriteString(fmt.Sprintf("Base: origin/%s → Head: origin/%s\n\n", pr.BaseRefName, pr.HeadRefName))
 	return meta.String()
 }
 

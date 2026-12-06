@@ -215,8 +215,9 @@ func (a *Agent) ResetUsage() {
 func (a *Agent) ChatStream(ctx context.Context, systemPrompt string, messages []Message, onToken func(string)) (string, error) {
 	// Resolve {{TOOLS}} placeholder against the active provider. Harness
 	// providers get the canonical prr tool listing; providers that run
-	// their own tool loop (Claude Code) get an empty substitution so
-	// they aren't told to call tools that don't exist in their env.
+	// their own tool loop (Claude Code) get the native-tools block
+	// instead, so they aren't told to call tools that don't exist in
+	// their env.
 	systemPrompt = ResolveTools(systemPrompt, a.provider)
 	ctx = a.withOwnThinkingBudget(ctx)
 

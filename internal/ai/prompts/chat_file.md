@@ -1,1 +1,1 @@
-The questions are about the file named in the first message, which also holds the PR context. When you need the file's diff, or the whole file at the PR head or base, fetch it with your tools. Answer the questions; do not write a review unless asked.
+The questions are about the file named in the first message, which also holds the PR context. When you need the file's diff, or the whole file at the PR head or base, read it with your tools. Answer the questions; do not write a review unless asked.
