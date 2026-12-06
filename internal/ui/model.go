@@ -577,6 +577,7 @@ func NewModel(prNumber string, aiClient ai.Client, aoiClient ai.Client, parallel
 		chatInput:          ta,
 		spinner:            s,
 		focusedPane:        PaneFileList,
+		aiPanelTab:         tabChat, // no review yet: the panel is the chat
 		prNumber:           prNumber,
 		loading:            true,
 		loadingMsg:         "Fetching PR data...",
@@ -913,6 +914,16 @@ func Shutdown() {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	updated, cmd := m.update(msg)
 	nm := updated.(Model)
+	// With no review and no tasks the panel has no tabs: its title is
+	// "Chat" and `[`/`]` don't cycle, so it must show the chat and its
+	// input. Several paths leave it on the Review tab (`a`, a review
+	// that ends without leaving one, `A` clearing it); a running
+	// review keeps it there to show its progress.
+	if !nm.reviewRunning && !nm.hasReview() && len(nm.tasks) == 0 && nm.aiPanelTab != tabChat {
+		nm.aiPanelTab = tabChat
+		nm.syncLayout()
+		cmd = tea.Batch(cmd, nm.renderActiveAIView())
+	}
 	if !nm.userTyping() && !nm.otherModalOpen() {
 		nm.openNextPrompt()
 	}

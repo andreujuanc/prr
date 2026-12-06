@@ -1320,6 +1320,7 @@ func TestFindingNav_JKInReviewTab(t *testing.T) {
 	m := newTestModel(t)
 	m.focusedPane = PaneChat
 	m.aiPanelTab = 0 // review tab
+	m.reviewState.Review = &state.AIReview{Summary: "done"} // the findings come from a review
 
 	m.reviewFindings = []state.ReviewFinding{
 		{File: "cmd/main.go", Line: 5, Title: "Issue 1"},
