@@ -53,12 +53,6 @@ type ModelSwitcher interface {
 	SwitchModel(cfg ProviderConfig) error
 }
 
-// ThinkingBudgetSetter is optionally implemented by clients that support
-// adjusting the thinking budget at runtime (e.g. lower for chat, higher for review).
-type ThinkingBudgetSetter interface {
-	SetThinkingBudget(budget int)
-}
-
 // UsageReporter is optionally implemented by clients that track token usage.
 type UsageReporter interface {
 	// Usage returns the accumulated token usage since last reset.

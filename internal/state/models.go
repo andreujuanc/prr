@@ -21,6 +21,18 @@ const (
 type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	// Display, when set, is what the chat shows instead of Content,
+	// e.g. "Review this file" for a review prompt that carries the
+	// whole diff. Content is still what the AI gets, on every turn.
+	Display string `json:"display,omitempty"`
+}
+
+// Shown returns the text the chat shows for the message.
+func (m Message) Shown() string {
+	if m.Display != "" {
+		return m.Display
+	}
+	return m.Content
 }
 
 // ── Structured review output ────────────────────────────────────────────
@@ -521,6 +533,12 @@ type State struct {
 	// run that produced any artifacts). Cleared by ClearForFreshReview
 	// when the user forces a re-review.
 	LastReview *ReviewMeta `json:"last_review,omitempty"`
+
+	// ResolvedFindings holds the keys of the Review tab findings the
+	// user (Space) or a finished fix task marked resolved. Kept here,
+	// not on the findings, because the TUI rebuilds its findings from
+	// Review/DeepFindings on every render.
+	ResolvedFindings map[string]bool `json:"resolved_findings,omitempty"`
 }
 
 // ReviewMeta is the proof-of-run record stored on State.LastReview.
@@ -853,6 +871,38 @@ func (s *State) GetFileType(path string) string {
 	return ""
 }
 
+// AppendChat appends msg to a file's chat, or to the PR-wide chat when
+// path is "". Locked: the TUI appends chat messages while a review run
+// may be saving or updating the same state.
+func (s *State) AppendChat(path string, msg Message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if path == "" {
+		s.GlobalChat = append(s.GlobalChat, msg)
+		return
+	}
+	fs, ok := s.Files[path]
+	if !ok {
+		fs = &FileState{Status: StatusUnreviewed}
+		s.Files[path] = fs
+	}
+	fs.Chat = append(fs.Chat, msg)
+}
+
+// ClearChat empties a file's chat, or the PR-wide chat when path is
+// "". Locked for the same reason as AppendChat.
+func (s *State) ClearChat(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if path == "" {
+		s.GlobalChat = nil
+		return
+	}
+	if fs, ok := s.Files[path]; ok {
+		fs.Chat = nil
+	}
+}
+
 // SetBatchFindings stores the batch review purpose and findings for a file.
 func (s *State) SetBatchFindings(path, purpose, findings string) {
 	s.mu.Lock()
@@ -905,6 +955,7 @@ func (s *State) ClearAllCaches() {
 	s.SiblingClusterOutliers = nil
 	s.SiblingClusterHash = ""
 	s.LastReview = nil
+	s.ResolvedFindings = nil
 }
 
 // SetLastReview records that a review run completed against this PR,
@@ -1025,6 +1076,28 @@ func (s *State) GetDeepFindings() []DeepFinding {
 	out := make([]DeepFinding, len(s.DeepFindings))
 	copy(out, s.DeepFindings)
 	return out
+}
+
+// SetFindingResolved marks the finding with key resolved or not.
+func (s *State) SetFindingResolved(key string, resolved bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !resolved {
+		delete(s.ResolvedFindings, key)
+		return
+	}
+	if s.ResolvedFindings == nil {
+		s.ResolvedFindings = make(map[string]bool)
+	}
+	s.ResolvedFindings[key] = true
+}
+
+// IsFindingResolved reports whether the finding with key is marked
+// resolved.
+func (s *State) IsFindingResolved(key string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ResolvedFindings[key]
 }
 
 // ClearDeepFindings empties the persisted list. Used when the pipeline

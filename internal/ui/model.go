@@ -55,7 +55,9 @@ type RefsFetchedMsg struct {
 
 // DiffHashedMsg is sent when all diff hashes have been computed and state synced.
 type DiffHashedMsg struct {
-	State        *state.State
+	State        *state.State              // loaded from disk and synced; nil when not loaded (refresh)
+	Hashes       map[string]string         // filePath -> diff hash
+	PRFiles      map[string]bool           // every PR file
 	RawDiffs     map[string]string         // filePath -> raw diff content
 	AnchorDiffs  map[string]string         // every PR file -> its diff as GitHub shows it (git.GetAnchorDiff)
 	SkippedFiles map[string]git.SkipReason // filePath -> reason skipped from AI
@@ -70,13 +72,26 @@ type StyledDiffMsg struct {
 	Reload   bool // true when reloading same file (preserve scroll position)
 }
 
-// AIChatDeltaMsg carries a streamed token chunk from the AI.
+// AIChatDeltaMsg carries a streamed token chunk from a chat run.
+// ChatKey and ReqID name the run (see chatRun); a delta for a run that
+// is no longer current is dropped.
 type AIChatDeltaMsg struct {
-	Token string
+	ChatKey string
+	ReqID   int
+	Token   string
 }
 
-// AIChatDoneMsg signals the AI response is complete.
+// AIChatDoneMsg signals a chat run's reply is complete. ChatKey and
+// ReqID name the run, as in AIChatDeltaMsg.
 type AIChatDoneMsg struct {
+	ChatKey      string
+	ReqID        int
+	FullResponse string
+	Err          error
+}
+
+// AIReviewDoneMsg signals the PR-wide review run is complete.
+type AIReviewDoneMsg struct {
 	FullResponse string
 	Err          error
 	// Review data — set by multi-pass review and file review for persistence
@@ -98,8 +113,21 @@ type AIChatDoneMsg struct {
 	Usage review.PhaseUsage
 }
 
-// aiStreamTickMsg triggers a batched render of accumulated AI tokens.
-type aiStreamTickMsg struct{}
+// aiStreamTickMsg triggers a batched render of the tokens accumulated
+// by chat key's run.
+type aiStreamTickMsg struct{ key string }
+
+// chatRun is the in-flight AI reply of one chat. Chats are keyed by
+// file path, "" for the PR-wide chat; each has at most one run, and
+// runs of different chats proceed in parallel.
+type chatRun struct {
+	reqID        int                // tags this run's messages; stale ones are dropped
+	buffer       string             // styled stream shown in the chat (thoughts, tools, text)
+	text         string             // plain reply text so far, saved if the run is cancelled
+	dirty        bool               // buffer has tokens not yet drawn
+	cancel       context.CancelFunc // cancels the request
+	historyCache string             // rendered chat history shown above the stream
+}
 
 // previewTickMsg fires after a debounce delay to trigger file preview.
 // seq is compared with m.previewSeq to discard stale ticks.
@@ -213,8 +241,11 @@ type ActionsJobsFetchedMsg struct {
 // actionsTickMsg triggers a re-fetch of workflow runs for polling.
 type actionsTickMsg struct{}
 
-// flashDismissMsg is sent after the flash message timeout expires.
-type flashDismissMsg struct{}
+// flashDismissMsg is sent when flash seq's timeout expires.
+type flashDismissMsg struct{ seq int }
+
+// flashErrDismissMsg is sent when error flash seq's timeout expires.
+type flashErrDismissMsg struct{ seq int }
 
 // FindingPublishedMsg is sent after a single finding is posted as a GitHub line comment.
 type FindingPublishedMsg struct {
@@ -320,6 +351,9 @@ type Model struct {
 
 	// Refresh tracking: when non-empty, PRFetchedMsg compares OIDs to skip no-op refreshes
 	refreshOldOid string
+	// refreshing is true while an `o` refresh runs in the background: no
+	// splash, the UI stays live, and the user's place is kept afterwards.
+	refreshing bool
 
 	// Diff context
 	contextLines    int // number of context lines for git diff (-U<n>)
@@ -329,18 +363,18 @@ type Model struct {
 	skippedFiles map[string]git.SkipReason
 
 	// AI
-	aiClient           ai.Client
-	aoiClient          ai.Client // optional: lightweight model for AOI security pre-scan
-	aiModelName        string    // model identifier for display (e.g. "gemini-3.1-pro-preview")
-	aoiModelName       string    // AOI model identifier for display
-	aiStreaming        bool      // true while AI is generating
-	aiStreamBuffer     string    // accumulated streamed response
-	aiStreamDirty      bool      // true when buffer has unflushed tokens
-	aiCancelFn         context.CancelFunc
-	aiChatHistoryCache string                // pre-rendered markdown of completed messages (for streaming perf)
-	aiReviewBatches    []AIReviewBatchInfo   // batch list for in-place rendering
-	aiReviewStatuses   []AIReviewBatchStatus // per-batch status
-	aiReviewPhase      string                // "batch" or "synthesis"
+	aiClient         ai.Client
+	aoiClient        ai.Client             // optional: lightweight model for AOI security pre-scan
+	aiModelName      string                // model identifier for display (e.g. "gemini-3.1-pro-preview")
+	aoiModelName     string                // AOI model identifier for display
+	chatRuns         map[string]*chatRun   // in-flight chat replies by chat key (file path, "" = PR chat)
+	chatReqSeq       int                   // last chatRun.reqID handed out
+	chatViewKey      string                // chat whose transcript chatViewport holds
+	reviewRunning    bool                  // true while the PR-wide review runs (one at a time)
+	reviewCancelFn   context.CancelFunc    // cancels the PR-wide review; nil once cancelled
+	aiReviewBatches  []AIReviewBatchInfo   // batch list for in-place rendering
+	aiReviewStatuses []AIReviewBatchStatus // per-batch status
+	aiReviewPhase    string                // "batch" or "synthesis"
 
 	// reviewProgress is the single source of truth for the in-progress
 	// phase view. Replaces the unbounded batch list that previously
@@ -368,6 +402,23 @@ type Model struct {
 	commentSide  string                         // "LEFT" or "RIGHT"
 	diffCursor   int                            // cursor position within visible diff lines (for line selection)
 
+	// commentDiscardArmed: Esc was pressed once on a non-empty comment
+	// draft; a second Esc discards it, any other key disarms.
+	commentDiscardArmed bool
+
+	// chatClearArmed: Ctrl+K was pressed once on a non-empty chat, the
+	// one keyed chatClearKey; a second Ctrl+K on that chat clears it,
+	// any other key or a click disarms.
+	chatClearArmed bool
+	chatClearKey   string
+
+	// GitHub writes: one at a time. postedFindings (findingKey → true)
+	// keeps this session from posting a finding twice; postingFindingKeys
+	// are the findings of the write in flight.
+	githubPosting      bool
+	postedFindings     map[string]bool
+	postingFindingKeys []string
+
 	// Navigable review findings
 	reviewFindings     []state.ReviewFinding // flat ordered list of findings (severity-sorted, matching render order)
 	reviewCursor       int                   // currently highlighted finding index (-1 = none)
@@ -393,6 +444,12 @@ type Model struct {
 	themePickerCursor  int    // selected index in theme picker
 	themeBeforePicker  string // theme ID before opening picker (for revert on Esc)
 	errorMsg           string // transient error shown as modal overlay
+	errorScroll        int    // first body row shown in the error modal
+	helpScroll         int    // first body row shown in the help modal
+
+	// mouseOff: mouse capture switched off (F2) so the terminal's own
+	// text selection works.
+	mouseOff bool
 
 	// Finding publish/pipe overlays (no background dimming)
 	confirmOverlay    *confirmModal // non-nil when confirm modal is active
@@ -400,6 +457,9 @@ type Model struct {
 	pipeTargets       []pipe.Target // loaded from config
 	repoRoot          string        // git repo root (resolved once at init)
 	flashMsg          string        // brief status flash (auto-clears on next key)
+	flashSeq          int           // numbers timed flashes so an old timer can't clear a newer one
+	flashErr          string        // error flash: survives keys, clears on Esc or its timeout
+	flashErrSeq       int           // numbers error flashes so an old timer can't clear a newer one
 
 	// Background tasks (Fix with OpenCode)
 	tasks         []*Task           // all tasks (running, completed, failed, cancelled)
@@ -411,6 +471,7 @@ type Model struct {
 	// Permission/question overlays (from background tasks)
 	permissionOverlay *permissionModal // non-nil when permission approval needed
 	questionOverlay   *questionModal   // non-nil when question needs answering
+	taskPrompts       []taskPrompt     // waiting to be shown, oldest first
 
 	// PR picker modal (shown when no PR number given on startup)
 	showPRPicker    bool             // PR picker visible
@@ -539,6 +600,7 @@ func NewModel(prNumber string, aiClient ai.Client, aoiClient ai.Client, parallel
 		showInlineFindings: true,
 		useChroma:          useChroma,
 		blameCache:         make(map[string]map[int]git.BlameLine),
+		chatRuns:           make(map[string]*chatRun),
 		updateCheck:        newUpdateCheck(),
 	}
 
@@ -600,12 +662,17 @@ func fetchRefs(base, head, headRefOid string) tea.Cmd {
 	}
 }
 
-func computeHashes(prNumber, base, head string, files []git.PRFile) tea.Cmd {
+func computeHashes(prNumber, base, head string, files []git.PRFile, load bool) tea.Cmd {
 	return func() tea.Msg {
-		// Load existing state
-		st, err := state.Load(prNumber)
-		if err != nil {
-			return DiffHashedMsg{Err: fmt.Errorf("failed to load state: %w", err)}
+		// Load existing state, unless the caller syncs the one it has
+		// (load false: a refresh, see DiffHashedMsg)
+		var st *state.State
+		if load {
+			var err error
+			st, err = state.Load(prNumber)
+			if err != nil {
+				return DiffHashedMsg{Err: fmt.Errorf("failed to load state: %w", err)}
+			}
 		}
 
 		// Compute diff hashes for all files and store raw diffs
@@ -637,15 +704,17 @@ func computeHashes(prNumber, base, head string, files []git.PRFile) tea.Cmd {
 			rawDiffs[f.Path] = rawDiff
 		}
 
-		// Sync state with current diffs
-		st.SyncWithDiffs(hashes, prFiles)
+		if st != nil {
+			// Sync state with current diffs
+			st.SyncWithDiffs(hashes, prFiles)
 
-		// Save updated state
-		if err := state.Save(st); err != nil {
-			log.Printf("Warning: failed to save state: %v", err)
+			// Save updated state
+			if err := state.Save(st); err != nil {
+				log.Printf("Warning: failed to save state: %v", err)
+			}
 		}
 
-		return DiffHashedMsg{State: st, RawDiffs: rawDiffs, AnchorDiffs: anchorDiffs, SkippedFiles: skippedFiles, Err: nil}
+		return DiffHashedMsg{State: st, Hashes: hashes, PRFiles: prFiles, RawDiffs: rawDiffs, AnchorDiffs: anchorDiffs, SkippedFiles: skippedFiles, Err: nil}
 	}
 }
 
@@ -791,18 +860,18 @@ func pollActionsTick() tea.Cmd {
 }
 
 // streamAIChat runs a single ChatStream call as a tea.Cmd, streaming
-// tokens back via tea.Msg. cleanup (nullable) is invoked when the
-// stream returns — used to release the parent context-cancel so Esc
-// hooks can be cleared.
-func streamAIChat(client ai.Client, ctx context.Context, systemPrompt string, messages []ai.Message, p *tea.Program, cleanup func()) tea.Cmd {
+// tokens back via tea.Msg tagged with the run's chat key and request
+// ID. cleanup (nullable) is invoked when the stream returns — used to
+// release the parent context-cancel so Esc hooks can be cleared.
+func streamAIChat(client ai.Client, ctx context.Context, systemPrompt string, messages []ai.Message, p *tea.Program, key string, reqID int, cleanup func()) tea.Cmd {
 	return func() tea.Msg {
 		if cleanup != nil {
 			defer cleanup()
 		}
 		fullResponse, err := client.ChatStream(ctx, systemPrompt, messages, func(token string) {
-			p.Send(AIChatDeltaMsg{Token: token})
+			p.Send(AIChatDeltaMsg{ChatKey: key, ReqID: reqID, Token: token})
 		})
-		return AIChatDoneMsg{FullResponse: fullResponse, Err: err}
+		return AIChatDoneMsg{ChatKey: key, ReqID: reqID, FullResponse: fullResponse, Err: err}
 	}
 }
 
@@ -835,7 +904,29 @@ func Shutdown() {
 	}
 }
 
+// Update runs update, then shows the next queued OpenCode prompt unless
+// one is open, another modal is up or the user is typing. Checked after
+// every message, not in the handlers, because typing and modals end in
+// many places (comment closed or posted, focus or tab moved off the chat
+// input, a review switching tabs, a modal dismissed). Likewise it lays
+// out again when the file tree's rows changed the pane widths.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	updated, cmd := m.update(msg)
+	nm := updated.(Model)
+	if !nm.userTyping() && !nm.otherModalOpen() {
+		nm.openNextPrompt()
+	}
+	// The file pane is as wide as its visible rows need, so a folder
+	// expanded or collapsed (or a file revealed or filtered) can change
+	// every pane's width. Lay out again so mouse hit-testing (paneAt)
+	// and the diff width follow what render draws.
+	if cols := nm.columns(); nm.ready && (cols[0] != nm.filesWidths.pane || cols[1] != nm.diffWidths.pane || cols[2] != nm.aiWidths.pane) {
+		cmd = tea.Batch(cmd, nm.syncLayoutWithRerender())
+	}
+	return nm, cmd
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var (
 		cmd  tea.Cmd
 		cmds []tea.Cmd
@@ -844,14 +935,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case spinner.TickMsg:
 		// Only tick spinner when something is loading/streaming
-		if m.loading || m.aiStreaming || m.prPickerLoading {
+		if m.loading || m.reviewRunning || len(m.chatRuns) > 0 || m.prPickerLoading {
 			m.spinner, cmd = m.spinner.Update(msg)
 			// Refresh the review-progress view on every tick so the
 			// active phase's spinner glyph and the "elapsed" timer
 			// advance smoothly between AIReview* events (which may be
 			// seconds apart during e.g. AOI pre-scan).
 			if m.reviewProgress.IsActive() && !m.hasFileSelected() {
-				m.updateChatViewWithStream()
+				m.updateReviewViewWithStream()
 			}
 			return m, cmd
 		}
@@ -882,6 +973,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.loading = false
 			m.loadingMsg = ""
 			m.refreshOldOid = ""
+			if m.refreshing {
+				m.refreshing = false
+				return m, m.setErrorFlash(fmt.Sprintf("Refresh failed: %v", msg.Err))
+			}
 			m.setDiffContent(
 				styleAccentRed.Render(
 					fmt.Sprintf("Error fetching PR: %v", msg.Err)))
@@ -894,11 +989,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.loading = false
 				m.loadingMsg = ""
 				m.refreshOldOid = ""
+				m.refreshing = false
 				log.Printf("Refresh: PR is up to date (head=%s)", msg.PR.HeadRefOid[:8])
-				// Brief flash message via diff title — just update PR metadata
+				// Just update PR metadata; populateFileList keeps the tree as the user left it
 				m.pr = msg.PR
 				m.populateFileList(m.reviewState)
-				return m, nil
+				return m, m.setFlash("Up to date")
 			}
 			log.Printf("Refresh: PR has new commits (old=%s new=%s)",
 				m.refreshOldOid[:8], msg.PR.HeadRefOid[:8])
@@ -930,6 +1026,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Err != nil {
 			m.loading = false
 			m.loadingMsg = ""
+			if m.refreshing {
+				m.refreshing = false
+				return m, m.setErrorFlash(fmt.Sprintf("Refresh failed: %v", msg.Err))
+			}
 			m.setDiffContent(
 				styleAccentRed.Render(
 					fmt.Sprintf("Error fetching refs: %v", msg.Err)))
@@ -937,12 +1037,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.loadingMsg = "Computing diff hashes..."
-		return m, computeHashes(m.prNumber, m.pr.BaseRefName, m.pr.HeadRefName, m.pr.Files)
+		// A refresh keeps the state it has (see DiffHashedMsg)
+		load := !m.refreshing || m.reviewState == nil
+		return m, computeHashes(m.prNumber, m.pr.BaseRefName, m.pr.HeadRefName, m.pr.Files, load)
 
 	case DiffHashedMsg:
 		m.loading = false
 		m.loadingMsg = ""
+		refreshed := m.refreshing
+		m.refreshing = false
 		if msg.Err != nil {
+			// A failed refresh keeps the state shown. Not the corrupt-state
+			// modal: its Esc quits.
+			if refreshed {
+				return m, m.setErrorFlash(fmt.Sprintf("Refresh failed: %v", msg.Err))
+			}
 			// State file corruption is a recoverable user-facing
 			// problem: route to a confirm modal instead of leaving
 			// the user with a generic "Error syncing state" string
@@ -962,7 +1071,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.populateFileList(nil)
 			return m, nil
 		}
-		m.reviewState = msg.State
+		if msg.State != nil {
+			m.reviewState = msg.State
+		} else if m.reviewState != nil {
+			// Refresh: sync the state in memory rather than swap in a copy
+			// loaded when the refresh started. The user (review marks,
+			// resolved findings) and tasks kept changing it meanwhile.
+			m.reviewState.SyncWithDiffs(msg.Hashes, msg.PRFiles)
+			if err := state.Save(m.reviewState); err != nil {
+				log.Printf("Warning: failed to save state: %v", err)
+			}
+		}
 		m.rawDiffs = msg.RawDiffs
 		m.anchorDiffs = msg.AnchorDiffs
 		m.skippedFiles = msg.SkippedFiles
@@ -1019,16 +1138,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 		}
 		m.populateFileList(m.reviewState)
-		m.selectedFile = ""
-		m.viewMode = viewModeOverview
-		m.setDiffContent(m.renderOverview())
-		m.diffViewport.GotoTop()
-		// If the loaded state already has a review (cached from a
-		// previous session — synthesized Review or persisted
-		// DeepFindings), open the Review tab so the user sees the
-		// previous findings on PR reopen instead of an empty Chat tab.
-		if m.hasReview() {
-			m.aiPanelTab = tabReview
+		var refreshCmd tea.Cmd
+		if refreshed {
+			// The PR had new commits: keep the user where they were.
+			refreshCmd = tea.Batch(m.reopenViewAfterRefresh(), m.setFlash("PR updated"))
+		} else {
+			m.selectedFile = ""
+			m.viewMode = viewModeOverview
+			m.setDiffContent(m.renderOverview())
+			m.diffViewport.GotoTop()
+			// If the loaded state already has a review (cached from a
+			// previous session — synthesized Review or persisted
+			// DeepFindings), open the Review tab so the user sees the
+			// previous findings on PR reopen instead of an empty Chat tab.
+			if m.hasReview() {
+				m.aiPanelTab = tabReview
+			}
 		}
 		chatCmd := m.renderActiveAIView()
 		var actionsCmd tea.Cmd
@@ -1037,7 +1162,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.actionsLoading = true
 			actionsCmd = fetchActions(m.pr.HeadRefOid)
 		}
-		return m, tea.Batch(fetchComments(m.prNumber), chatCmd, actionsCmd)
+		return m, tea.Batch(fetchComments(m.prNumber), chatCmd, actionsCmd, refreshCmd)
 
 	case CommentsFetchedMsg:
 		if msg.Err != nil {
@@ -1125,11 +1250,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case CommentCreatedMsg:
+		m.finishGitHubWrite(msg.Err)
 		if msg.Err != nil {
-			m.setDiffContent(
-				styleAccentRed.Render(
-					fmt.Sprintf("Error posting comment: %v", msg.Err)))
-		} else if msg.Comment != nil {
+			// Reopen the draft so the comment isn't lost.
+			m.commenting = true
+			m.syncLayout()
+			cmds = append(cmds, m.commentInput.Focus(), m.setErrorFlash(fmt.Sprintf("Error posting comment: %v", msg.Err)))
+			return m, tea.Batch(cmds...)
+		}
+		m.commenting = false
+		m.commentInput.Reset()
+		m.syncLayout()
+		cmds = append(cmds, m.setFlash("Comment posted"))
+		if msg.Comment != nil {
 			// Add to local state
 			m.comments[msg.Comment.Path] = append(m.comments[msg.Comment.Path], *msg.Comment)
 			// Re-render the diff with the new comment
@@ -1143,18 +1276,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case SubmitReviewMsg:
+		m.finishGitHubWrite(msg.Err)
 		if msg.Err != nil {
+			m.flashMsg = ""
 			m.errorMsg = fmt.Sprintf("Error submitting review:\n\n%v", msg.Err)
-		} else {
-			m.errorMsg = ""
-			m.chatViewport.SetContent(
-				styleAccentGreen.Render("Review submitted to GitHub successfully."))
+			return m, nil
 		}
-		return m, nil
+		m.errorMsg = ""
+		return m, m.setFlash("Review submitted to GitHub")
 
 	case FindingPublishedMsg:
+		m.finishGitHubWrite(msg.Err)
 		if msg.Err != nil {
-			cmds = append(cmds, m.setFlash(fmt.Sprintf("Error: %v", msg.Err)))
+			cmds = append(cmds, m.setErrorFlash(fmt.Sprintf("Error: %v", msg.Err)))
 		} else {
 			cmds = append(cmds, m.setFlash(fmt.Sprintf("Comment posted on %s:%d", msg.Finding.File, msg.Finding.Line)))
 			// Add to local comments state
@@ -1171,20 +1305,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case FindingsBatchPublishedMsg:
+		m.finishGitHubWrite(msg.Err)
 		if msg.Err != nil {
-			return m, m.setFlash(fmt.Sprintf("Error submitting review: %v", msg.Err))
+			return m, m.setErrorFlash(fmt.Sprintf("Error submitting review: %v", msg.Err))
 		}
 		return m, m.setFlash(fmt.Sprintf("Review submitted with %d comments", msg.Count))
 
 	case PRCommentPostedMsg:
+		m.finishGitHubWrite(msg.Err)
 		if msg.Err != nil {
-			return m, m.setFlash(fmt.Sprintf("Error posting comment: %v", msg.Err))
+			return m, m.setErrorFlash(fmt.Sprintf("Error posting comment: %v", msg.Err))
 		}
 		return m, m.setFlash(fmt.Sprintf("PR comment posted for %s:%d", msg.Finding.File, msg.Finding.Line))
 
 	case PipeResultMsg:
 		if msg.Err != nil {
-			return m, m.setFlash(fmt.Sprintf("Pipe \"%s\" failed: %v", msg.Target.Name, msg.Err))
+			return m, m.setErrorFlash(fmt.Sprintf("Pipe \"%s\" failed: %v", msg.Target.Name, msg.Err))
 		}
 		output := strings.TrimSpace(string(msg.Output))
 		if output == "" {
@@ -1197,7 +1333,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case flashDismissMsg:
-		m.flashMsg = ""
+		if msg.seq == m.flashSeq {
+			m.flashMsg = ""
+		}
+		return m, nil
+
+	case flashErrDismissMsg:
+		if msg.seq == m.flashErrSeq {
+			m.flashErr = ""
+		}
 		return m, nil
 
 	case opencodeReadyMsg:
@@ -1209,21 +1353,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case TaskPermissionMsg:
-		// A task needs permission approval — show the modal
-		m.permissionOverlay = &permissionModal{
+		// A task needs permission approval — queue the modal (Update
+		// opens it when the user isn't busy; ctrl+o opens it at once)
+		m.taskPrompts = append(m.taskPrompts, taskPrompt{permission: &permissionModal{
 			taskID:     msg.ID,
 			permission: msg.Permission,
 			cursor:     0, // default to Approve
-		}
+		}})
 		return m, nil
 
 	case TaskQuestionMsg:
-		// A task needs the user to answer a question — show the modal
-		m.questionOverlay = &questionModal{
+		// A task needs the user to answer a question — queue the modal
+		m.taskPrompts = append(m.taskPrompts, taskPrompt{question: &questionModal{
 			taskID:   msg.ID,
 			question: msg.Question,
 			cursor:   0,
-		}
+		}})
 		return m, nil
 
 	case TaskOutputMsg:
@@ -1242,17 +1387,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case TaskDoneMsg:
+		if msg.ID == -1 {
+			// spawnFixTask's server start failed: no task was created.
+			m.flashMsg = ""
+			m.errorMsg = fmt.Sprintf("OpenCode server failed to start:\n\n%v", msg.Err)
+		}
+		m.dropTaskPrompts(msg.ID)
 		// Task finished — find it and update
 		for i, t := range m.tasks {
 			if t.ID == msg.ID {
 				// Auto-resolve the finding if task completed successfully
 				if t.GetStatus() == TaskCompleted {
-					if t.FindingIdx >= 0 && t.FindingIdx < len(m.reviewFindings) {
-						m.reviewFindings[t.FindingIdx].Resolved = true
-						// Re-render review if on Review tab
-						if m.aiPanelTab == tabReview {
-							cmds = append(cmds, m.rerenderReviewWithCursor())
-						}
+					m.setFindingResolved(t.Finding, true)
+					// Re-render review if on Review tab, else drop the
+					// cached render so the tab shows the mark when opened
+					if m.aiPanelTab == tabReview {
+						cmds = append(cmds, m.rerenderReviewWithCursor())
+					} else {
+						m.aiReviewRendered = ""
 					}
 				}
 				// Refresh diff pane if viewing this task
@@ -1284,9 +1436,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.reviewViewport.SetContent(msg.Content)
 				m.reviewViewport.GotoTop()
 			}
-		} else if msg.Tab == m.aiPanelTab && msg.FilePath == m.selectedFile {
-			m.chatViewport.SetContent(msg.Content)
-			m.chatViewport.GotoTop()
+		} else if msg.Tab == m.aiPanelTab && msg.FilePath == m.chatKey() && m.chatRuns[msg.FilePath] == nil {
+			// A chat with a run in flight is drawn by the stream
+			// renderer (history + live reply); this history-only
+			// render would hide the reply.
+			m.setChatContent(msg.FilePath, msg.Content)
 		}
 		return m, nil
 
@@ -1359,7 +1513,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.reviewProgress.SetCounter("batches_total", len(msg.Batches))
 		m.reviewProgress.Activate("phase1")
-		m.updateChatViewWithStream()
+		m.updateReviewViewWithStream()
 		return m, nil
 
 	case AIReviewPhaseMsg:
@@ -1372,7 +1526,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if msg.Status != "" {
 			m.reviewProgress.SetDetail(msg.Phase, msg.Status)
 		}
-		m.updateChatViewWithStream()
+		m.updateReviewViewWithStream()
 		return m, nil
 
 	case AIReviewAOIMsg:
@@ -1385,19 +1539,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.reviewProgress.SetCounter("aoi_total", msg.AOIs)
 			m.reviewProgress.SetCounter("aoi_scanned", msg.AOIs)
 			m.reviewProgress.Complete("aoi")
-			if msg.AOIs > 0 {
-				m.aiStreamBuffer += fmt.Sprintf("\n%s %s\n",
-					checkMark, msg.Status)
-			} else {
-				m.aiStreamBuffer += fmt.Sprintf("\n%s\n", msg.Status)
-			}
 		} else {
 			m.reviewProgress.SetDetail("aoi", msg.Status)
-			// Update in-progress status (legacy buffer kept for tests
-			// that read it directly; the tracker drives the new view).
-			m.aiStreamBuffer = msg.Status + "\n"
 		}
-		m.updateChatViewWithStream()
+		m.updateReviewViewWithStream()
 		return m, nil
 
 	case AIReviewProgressMsg:
@@ -1421,7 +1566,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.aiReviewBatches[msg.Batch].Label)
 			}
 		}
-		m.updateChatViewWithStream()
+		m.updateReviewViewWithStream()
 		return m, nil
 
 	case AIReviewSynthesisMsg:
@@ -1429,18 +1574,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.reviewProgress.IsActive() {
 			m.reviewProgress.Activate("phase2")
 		}
-		m.updateChatViewWithStream()
+		m.updateReviewViewWithStream()
 		return m, nil
 
 	case AIChatDeltaMsg:
-		if m.aiStreaming {
+		// Tokens go to the run they came from, whichever chat is on
+		// screen; a stale run's tokens (cancelled, superseded) are
+		// dropped.
+		if run := m.chatRuns[msg.ChatKey]; run != nil && run.reqID == msg.ReqID {
 			token := msg.Token
 			if after, ok := strings.CutPrefix(token, "\x00THOUGHT:"); ok {
 				// Thought text — render each line individually to prevent
 				// viewport word-wrapping from breaking ANSI escape codes
 				thought := after
 				for line := range strings.SplitSeq(thought, "\n") {
-					m.aiStreamBuffer += styleThought.Render(line) + "\n"
+					run.buffer += styleThought.Render(line) + "\n"
 				}
 			} else if after, ok := strings.CutPrefix(token, "\x00TOOL_START:"); ok {
 				// Tool execution starting — show name and args
@@ -1450,7 +1598,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if len(tool) > maxLen {
 					tool = "…" + tool[len(tool)-(maxLen-1):]
 				}
-				m.aiStreamBuffer += "\n" + styleToolCall.Render(prefix+tool+" …") + "\n"
+				run.buffer += "\n" + styleToolCall.Render(prefix+tool+" …") + "\n"
 			} else if after, ok := strings.CutPrefix(token, "\x00TOOL_DONE:"); ok {
 				// Tool execution finished — show status and duration
 				// Format: name|status|duration
@@ -1466,7 +1614,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if len(line) > maxLen {
 						line = line[:maxLen-1] + "…"
 					}
-					m.aiStreamBuffer += styleToolCall.Render(line) + "\n"
+					run.buffer += styleToolCall.Render(line) + "\n"
 				}
 			} else if after, ok := strings.CutPrefix(token, "\x00TOOL:"); ok {
 				// Legacy tool call indicator (backward compat)
@@ -1476,23 +1624,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if len(tool) > maxLen {
 					tool = "…" + tool[len(tool)-(maxLen-1):]
 				}
-				m.aiStreamBuffer += "\n" + styleToolCall.Render(prefix+tool) + "\n"
+				run.buffer += "\n" + styleToolCall.Render(prefix+tool) + "\n"
 			} else {
-				m.aiStreamBuffer += token
+				run.buffer += token
+				run.text += token
 			}
-			if !m.aiStreamDirty {
-				m.aiStreamDirty = true
+			if !run.dirty {
+				run.dirty = true
+				key := msg.ChatKey
 				return m, tea.Tick(33*time.Millisecond, func(time.Time) tea.Msg {
-					return aiStreamTickMsg{}
+					return aiStreamTickMsg{key: key}
 				})
 			}
 		}
 		return m, nil
 
 	case aiStreamTickMsg:
-		if m.aiStreamDirty {
-			m.aiStreamDirty = false
-			m.updateChatViewWithStream()
+		// Only the chat on screen is drawn; another chat's buffer is
+		// drawn when the user switches to it (renderChatForFile).
+		if run := m.chatRuns[msg.key]; run != nil && run.dirty {
+			run.dirty = false
+			if msg.key == m.chatKey() {
+				m.updateChatViewOnly()
+			}
 		}
 		return m, nil
 
@@ -1507,17 +1661,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case AIChatDoneMsg:
-		// AIChatDoneMsg is shared between chat completion and review
-		// completion. We disambiguate via reviewProgress.IsActive(),
-		// which is set true by triggerAIReview's Start call at the
-		// beginning of a PR review and stays true through every event
-		// until this handler runs. The tracker is the single source of
-		// truth for "was this run a review run".
-		wasReview := m.reviewProgress.IsActive()
+		// A done for a run that is no longer current (cancelled — its
+		// reply was saved then — or superseded) must not touch the
+		// chat's current run.
+		run := m.chatRuns[msg.ChatKey]
+		if run == nil || run.reqID != msg.ReqID {
+			return m, nil
+		}
+		delete(m.chatRuns, msg.ChatKey)
+		reply := msg.FullResponse
+		if msg.Err != nil {
+			log.Printf("AI chat error: %v", msg.Err)
+			reply = strings.TrimSpace(reply + "\n\n" + fmt.Sprintf("[error: %v]", msg.Err))
+		}
+		return m, m.saveAIResponseTo(msg.ChatKey, reply)
 
-		m.aiStreaming = false
-		m.aiCancelFn = nil
-		m.aiStreamDirty = false // prevent stale tick from rendering after completion
+	case AIReviewDoneMsg:
+		m.reviewRunning = false
+		m.reviewCancelFn = nil
 		m.aiReviewBatches = nil
 		m.aiReviewStatuses = nil
 		m.aiReviewPhase = ""
@@ -1525,42 +1686,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// ── Error path ──────────────────────────────────────────
 		if msg.Err != nil {
 			log.Printf("AI run error: %v", msg.Err)
-			if wasReview {
-				// Stamp the error onto state.LastReview so it survives
-				// the TUI exit — reopening the PR will show "review
-				// attempted, failed" with the message, instead of the
-				// misleading "no review yet" placeholder.
-				if m.reviewState != nil {
-					m.reviewState.SetLastReview(&state.ReviewMeta{
-						FindingsCount: len(m.reviewState.GetDeepFindings()),
-						Error:         msg.Err.Error(),
-						Summary:       "Review failed mid-flight.",
-					})
-					if err := state.Save(m.reviewState); err != nil {
-						log.Printf("Warning: failed to persist failure LastReview: %v", err)
-					}
+			// Stamp the error onto state.LastReview so it survives
+			// the TUI exit — reopening the PR will show "review
+			// attempted, failed" with the message, instead of the
+			// misleading "no review yet" placeholder.
+			if m.reviewState != nil {
+				m.reviewState.SetLastReview(&state.ReviewMeta{
+					FindingsCount: len(m.reviewState.GetDeepFindings()),
+					Error:         msg.Err.Error(),
+					Summary:       "Review failed mid-flight.",
+				})
+				if err := state.Save(m.reviewState); err != nil {
+					log.Printf("Warning: failed to persist failure LastReview: %v", err)
 				}
-				// Surface the failure on the Review tab (where the
-				// user is looking) by marking the active phase failed
-				// with the error as its detail. Render once, THEN
-				// reset, so the frozen frame the user sees is the
-				// error-decorated phase list, not a blank pane.
-				m.reviewProgress.FailActive(fmt.Sprintf("%v", msg.Err))
-				m.updateChatViewWithStream()
-				m.reviewProgress.Reset()
-				// Always re-render the Review tab so the error block
-				// (and any persisted partial findings) is visible.
-				m.aiReviewRendered = ""
-				m.reviewFindings = nil
-				m.reviewCursor = -1
-				m.aiPanelTab = tabReview
-				m.syncLayout()
-				cmd = m.renderActiveAIView()
-			} else {
-				m.aiStreamBuffer += "\n\n" + styleAccentRed.Render(
-					fmt.Sprintf("[error: %v]", msg.Err))
-				m.updateChatViewWithStream()
 			}
+			// Surface the failure on the Review tab (where the
+			// user is looking) by marking the active phase failed
+			// with the error as its detail. Render once, THEN
+			// reset, so the frozen frame the user sees is the
+			// error-decorated phase list, not a blank pane.
+			m.reviewProgress.FailActive(fmt.Sprintf("%v", msg.Err))
+			m.updateReviewViewWithStream()
+			m.reviewProgress.Reset()
+			// Always re-render the Review tab so the error block
+			// (and any persisted partial findings) is visible.
+			m.aiReviewRendered = ""
+			m.reviewFindings = nil
+			m.reviewCursor = -1
+			m.aiPanelTab = tabReview
+			m.syncLayout()
+			cmd = m.renderActiveAIView()
 			return m, cmd
 		}
 
@@ -1584,7 +1739,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// being absent. Failure is non-fatal; an earlier `prr review`
 		// snapshot may still be present and the per-PR state holds
 		// the run's metadata.
-		if wasReview && m.prNumber != "" && (msg.StructuredReview != nil || len(msg.DeepFindings) > 0) {
+		if m.prNumber != "" && (msg.StructuredReview != nil || len(msg.DeepFindings) > 0) {
 			data, mErr := review.MarshalResultJSON(m.pr, msg.FilesReviewed, msg.StructuredReview, msg.DeepFindings, msg.Usage)
 			if mErr != nil {
 				log.Printf("Warning: TUI review snapshot marshal failed: %v", mErr)
@@ -1629,29 +1784,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// on the Review tab even when the PR is clean (no findings) so
 		// the user sees an explicit "looks clean" instead of a frozen
 		// phase-tracker frame or a stray chat message.
-		if wasReview {
-			m.aiStreamBuffer = ""
-			m.aiChatHistoryCache = ""
-			m.aiPanelTab = tabReview
-			m.syncLayout()
-			cmd = m.renderActiveAIView()
-		} else if msg.Review != nil || len(msg.DeepFindings) > 0 {
-			// Non-review path that nonetheless produced review data
-			// (e.g. a single-file review that returned structured
-			// findings). Still route to the Review tab.
-			m.aiStreamBuffer = ""
-			m.aiChatHistoryCache = ""
-			m.aiPanelTab = tabReview
-			m.syncLayout()
-			cmd = m.renderActiveAIView()
-		} else {
-			// Genuine chat completion — save the assistant message
-			// and clear the streaming buffers.
-			cmd = m.saveAIResponse(msg.FullResponse)
-			m.aiStreamBuffer = ""
-			m.aiChatHistoryCache = ""
-		}
+		m.aiPanelTab = tabReview
+		m.syncLayout()
+		cmd = m.renderActiveAIView()
 		return m, cmd
+
+	case tea.MouseClickMsg:
+		return m.mouseClick(msg)
+
+	case tea.MouseWheelMsg:
+		return m.mouseWheel(msg)
 
 	case tea.PasteMsg:
 		// Bracketed paste is its own message type in bubbletea v2; in v1
@@ -1668,105 +1810,50 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		// ── Modal overlays intercept all keys when visible ──────
+		// The topmost one gets them: the checks below follow the draw
+		// order in render (help, pickers, error, prompts, confirm, menu).
 		// Clear flash message on any key press
 		if m.flashMsg != "" {
 			m.flashMsg = ""
 		}
-		// Permission overlay intercepts all keys
-		if m.permissionOverlay != nil {
-			switch msg.String() {
-			case "esc", "n":
-				cmd = m.denyPermission()
-				m.permissionOverlay = nil
-				if cmd != nil {
-					return m, cmd
-				}
-			case "y":
-				cmd = m.approvePermission()
-				m.permissionOverlay = nil
-				if cmd != nil {
-					return m, cmd
-				}
-			case "enter":
-				if m.permissionOverlay.cursor == 0 {
-					cmd = m.approvePermission()
-				} else {
-					cmd = m.denyPermission()
-				}
-				m.permissionOverlay = nil
-				if cmd != nil {
-					return m, cmd
-				}
-			case "h", "left":
-				m.permissionOverlay.cursor = 0
-			case "l", "right":
-				m.permissionOverlay.cursor = 1
-			case "tab":
-				m.permissionOverlay.cursor = (m.permissionOverlay.cursor + 1) % 2
+		// Any key but a second Ctrl+K disarms the chat clear
+		if msg.String() != "ctrl+k" {
+			m.chatClearArmed = false
+		}
+		// F1 (help) and F2 (mouse capture) work everywhere, typing
+		// and other modals included: no input or modal binds them.
+		switch msg.String() {
+		case "f1":
+			// The PR picker and the loading screen are drawn instead
+			// of the help modal, so it would open unseen.
+			if !m.showPRPicker && !m.loading {
+				m.showHelp = !m.showHelp
+				m.helpScroll = 0
 			}
 			return m, nil
+		case "f2":
+			m.mouseOff = !m.mouseOff
+			// Not setFlash: an error flash stays up underneath (turning
+			// the mouse off may be how the user copies it).
+			m.flashMsg = "Mouse capture on"
+			if m.mouseOff {
+				m.flashMsg = "Mouse capture off: select text with the mouse, F2 turns it back on"
+			}
+			return m, m.flashTimer()
 		}
-		// Question overlay intercepts all keys
-		if m.questionOverlay != nil {
+		// Help intercepts all keys; it is drawn over any other modal.
+		if m.showHelp {
 			switch msg.String() {
-			case "esc":
-				cmd = m.dismissQuestion()
-				m.questionOverlay = nil
-				if cmd != nil {
-					return m, cmd
-				}
-			case "enter":
-				cmd = m.selectQuestionOption()
-				m.questionOverlay = nil
-				if cmd != nil {
-					return m, cmd
-				}
+			case "?", "esc", "q":
+				m.showHelp = false
 			case "j", "down":
-				if m.questionOverlay.cursor < m.questionOverlay.optionCount()-1 {
-					m.questionOverlay.cursor++
-				}
+				m.helpScroll = m.scrollHelp(1)
 			case "k", "up":
-				if m.questionOverlay.cursor > 0 {
-					m.questionOverlay.cursor--
-				}
-			}
-			return m, nil
-		}
-		// Confirm modal intercepts all keys
-		if m.confirmOverlay != nil {
-			switch msg.String() {
-			case "esc", "q":
-				m.confirmOverlay = nil
-			case "enter":
-				cmd = m.executeConfirmAction()
-				m.confirmOverlay = nil
-				if cmd != nil {
-					return m, cmd
-				}
-			}
-			return m, nil
-		}
-		// Action menu intercepts all keys
-		if m.actionMenuOverlay != nil {
-			switch msg.String() {
-			case "esc", "q":
-				m.actionMenuOverlay = nil
-			case "j", "down":
-				if m.actionMenuOverlay.cursor < len(m.actionMenuOverlay.items)-1 {
-					m.actionMenuOverlay.cursor++
-				}
-			case "k", "up":
-				if m.actionMenuOverlay.cursor > 0 {
-					m.actionMenuOverlay.cursor--
-				}
-			case "enter":
-				m.executeActionMenuItem(m.actionMenuOverlay.cursor)
-				m.actionMenuOverlay = nil
-			default:
-				// Direct key shortcuts (c, C, g, 1, 2, 3...)
-				if m.executeActionMenuByKey(msg.String()) {
-					m.actionMenuOverlay = nil
-				}
+				m.helpScroll = m.scrollHelp(-1)
+			case "pgdown":
+				m.helpScroll = m.scrollHelp(m.modalBodyRows(helpFixedRows))
+			case "pgup":
+				m.helpScroll = m.scrollHelp(-m.modalBodyRows(helpFixedRows))
 			}
 			return m, nil
 		}
@@ -1806,6 +1893,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.showPRPicker = false
 					m.loading = true
 					m.loadingMsg = "Fetching PR data..."
+					// A refresh of the previous PR must not carry over.
+					m.refreshing = false
+					m.refreshOldOid = ""
 					m.actionsResetPolling()
 					return m, tea.Batch(
 						fetchPR(m.prNumber),
@@ -1817,18 +1907,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					)
 				}
 			}
-			return m, nil
-		}
-		if m.showHelp {
-			switch msg.String() {
-			case "?", "esc", "q":
-				m.showHelp = false
-			}
-			return m, nil
-		}
-		if m.errorMsg != "" {
-			// Any key dismisses the error modal
-			m.errorMsg = ""
 			return m, nil
 		}
 		if m.showModelPicker {
@@ -1848,12 +1926,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "enter":
 				si, ii := modelPickerItemAt(sections, m.modelPickerCursor)
 				selected := sections[si].items[ii]
+				m.flashErr = "" // the switch sets it when it fails
 				if si == 0 {
 					m.switchModel(selected.modelRef())
 				} else {
 					m.switchAOIModel(selected.modelRef())
 				}
 				m.showModelPicker = false
+				if m.flashErr != "" {
+					return m, m.errorFlashTimer()
+				}
 			}
 			return m, nil
 		}
@@ -1934,28 +2016,168 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-
-		// While AI is streaming, allow navigation but block chat input
-		if m.aiStreaming {
-			if msg.String() == "esc" || msg.String() == "ctrl+c" {
-				if m.aiCancelFn != nil {
-					m.aiCancelFn()
+		if m.errorMsg != "" {
+			// Long errors scroll; only Esc / Enter / q dismiss, so a
+			// scroll key can't close the error unread.
+			switch msg.String() {
+			case "esc", "enter", "q":
+				m.errorMsg = ""
+				m.errorScroll = 0
+			case "j", "down":
+				m.errorScroll = m.scrollError(1)
+			case "k", "up":
+				m.errorScroll = m.scrollError(-1)
+			case "pgdown":
+				m.errorScroll = m.scrollError(m.modalBodyRows(errorFixedRows))
+			case "pgup":
+				m.errorScroll = m.scrollError(-m.modalBodyRows(errorFixedRows))
+			}
+			return m, nil
+		}
+		// Permission overlay intercepts all keys
+		if m.permissionOverlay != nil {
+			switch msg.String() {
+			case "esc", "n":
+				cmd = m.denyPermission()
+				m.permissionOverlay = nil
+				if cmd != nil {
+					return m, cmd
 				}
-				m.aiStreaming = false
-				m.aiStreamBuffer += "\n" + styleAccentYellow.Render("[cancelled]")
-				m.updateChatViewWithStream()
-				return m, nil
+			case "y":
+				cmd = m.approvePermission()
+				m.permissionOverlay = nil
+				if cmd != nil {
+					return m, cmd
+				}
+			case "enter":
+				if m.permissionOverlay.cursor == 0 {
+					cmd = m.approvePermission()
+				} else {
+					cmd = m.denyPermission()
+				}
+				m.permissionOverlay = nil
+				if cmd != nil {
+					return m, cmd
+				}
+			case "h", "left":
+				m.permissionOverlay.cursor = 0
+			case "l", "right":
+				m.permissionOverlay.cursor = 1
+			case "tab":
+				m.permissionOverlay.cursor = (m.permissionOverlay.cursor + 1) % 2
 			}
-			// Block chat send (enter in chat pane) during streaming, but allow everything else
-			if m.focusedPane == PaneChat && msg.String() == "enter" {
-				return m, nil
+			return m, nil
+		}
+		// Question overlay intercepts all keys
+		if m.questionOverlay != nil {
+			switch msg.String() {
+			case "esc":
+				cmd = m.dismissQuestion()
+				m.questionOverlay = nil
+				if cmd != nil {
+					return m, cmd
+				}
+			case "enter":
+				cmd = m.selectQuestionOption()
+				m.questionOverlay = nil
+				if cmd != nil {
+					return m, cmd
+				}
+			case "j", "down":
+				if m.questionOverlay.cursor < m.questionOverlay.optionCount()-1 {
+					m.questionOverlay.cursor++
+				}
+			case "k", "up":
+				if m.questionOverlay.cursor > 0 {
+					m.questionOverlay.cursor--
+				}
 			}
+			return m, nil
+		}
+		if msg.String() == "ctrl+o" {
+			// Show the next queued OpenCode prompt, even mid-typing. It is
+			// drawn over the confirm modal and action menu and takes keys
+			// first; the modals drawn over it took this key above.
+			m.openNextPrompt()
+			return m, nil
+		}
+		// Confirm modal intercepts all keys
+		if m.confirmOverlay != nil {
+			switch msg.String() {
+			case "esc", "q":
+				if m.confirmOverlay.action == confirmDeleteCorruptState {
+					// "[Esc] Quit": without a state file there is nothing to show
+					return m, tea.Quit
+				}
+				m.confirmOverlay = nil
+			case "ctrl+c":
+				if m.confirmOverlay.action == confirmQuit {
+					// Ctrl+C asked to quit; again on the confirm, it quits
+					return m, tea.Quit
+				}
+			case "enter":
+				cmd = m.executeConfirmAction()
+				m.confirmOverlay = nil
+				if cmd != nil {
+					return m, cmd
+				}
+			}
+			return m, nil
+		}
+		// Action menu intercepts all keys
+		if m.actionMenuOverlay != nil {
+			switch msg.String() {
+			case "esc", "q":
+				m.actionMenuOverlay = nil
+			case "j", "down":
+				if m.actionMenuOverlay.cursor < len(m.actionMenuOverlay.items)-1 {
+					m.actionMenuOverlay.cursor++
+				}
+			case "k", "up":
+				if m.actionMenuOverlay.cursor > 0 {
+					m.actionMenuOverlay.cursor--
+				}
+			case "enter":
+				m.executeActionMenuItem(m.actionMenuOverlay.cursor)
+				m.actionMenuOverlay = nil
+			default:
+				// Direct key shortcuts (c, C, g, 1, 2, 3...)
+				if m.executeActionMenuByKey(msg.String()) {
+					m.actionMenuOverlay = nil
+				}
+			}
+			return m, nil
+		}
+
+		// Esc dismisses an error flash (other keys leave it up) and
+		// does nothing else: it must not also cancel a run or a draft.
+		if m.flashErr != "" && msg.String() == "esc" {
+			m.flashErr = ""
+			return m, nil
+		}
+
+		// Block chat send (enter in chat pane) while this chat streams, but allow everything else
+		if m.chatStreaming() && m.focusedPane == PaneChat && msg.String() == "enter" {
+			return m, nil
 		}
 
 		// Comment input mode
 		if m.commenting {
+			if m.githubPosting && !m.commentInput.Focused() {
+				// This draft is being posted: keep it as is until
+				// CommentCreatedMsg reopens or closes the box.
+				m.flashMsg = m.postBlockedReason(nil)
+				return m, nil
+			}
+			armed := m.commentDiscardArmed
+			m.commentDiscardArmed = false
 			switch msg.String() {
 			case "esc":
+				if !armed && strings.TrimSpace(m.commentInput.Value()) != "" {
+					m.commentDiscardArmed = true
+					m.flashMsg = "Esc again to discard draft"
+					return m, nil
+				}
 				m.commenting = false
 				m.commentInput.Reset()
 				m.commentInput.Blur()
@@ -1964,12 +2186,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "ctrl+s":
 				// Submit comment
 				body := strings.TrimSpace(m.commentInput.Value())
-				m.commenting = false
-				m.commentInput.Blur()
-				m.commentInput.Reset()
-				m.syncLayout()
 				if body != "" && m.pr != nil && m.hasFileSelected() {
-					cmd = createComment(
+					if reason := m.postBlockedReason(nil); reason != "" {
+						m.flashMsg = reason
+						return m, nil
+					}
+					// Keep the box open, blurred (it ignores input),
+					// until CommentCreatedMsg says how it went.
+					m.commentInput.Blur()
+					m.startGitHubWrite()
+					return m, createComment(
 						m.prNumber,
 						m.pr.HeadRefOid,
 						m.selectedFile,
@@ -1977,9 +2203,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.commentLine,
 						m.commentSide,
 					)
-					cmds = append(cmds, cmd)
 				}
-				return m, tea.Batch(cmds...)
+				m.commenting = false
+				m.commentInput.Blur()
+				m.commentInput.Reset()
+				m.syncLayout()
+				return m, nil
 			default:
 				m.commentInput, cmd = m.commentInput.Update(msg)
 				cmds = append(cmds, cmd)
@@ -1987,19 +2216,39 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// While AI is streaming, allow navigation but block chat input.
+		// Esc / Ctrl+C cancel the run the panel shows: the viewed
+		// chat's, else the PR-wide review. Other chats keep running.
+		// Overlays and the comment box (above) and the diff pane's Esc
+		// back-navigation get the key first.
+		if (msg.String() == "esc" && !m.escNavigatesBack()) || msg.String() == "ctrl+c" {
+			if m.chatStreaming() {
+				return m, m.cancelChatRun(m.chatKey())
+			}
+			if m.reviewRunning && m.reviewCancelFn != nil {
+				// The review's done message (context canceled) ends
+				// the run, so a new review can't start under it.
+				m.reviewCancelFn()
+				m.reviewCancelFn = nil
+				return m, nil
+			}
+		}
+
 		switch msg.String() {
 		case "ctrl+c":
-			return m, tea.Quit
+			return m, m.quit()
 		case "q":
 			if m.focusedPane != PaneChat {
-				return m, tea.Quit
+				return m, m.quit()
 			}
 		case "tab":
 			m.cyclePane(1)
+			m.cameFromFinding = false // left the finding: Esc no longer returns
 			cmd = m.syncFocus()
 			cmds = append(cmds, cmd)
 		case "shift+tab":
 			m.cyclePane(-1)
+			m.cameFromFinding = false
 			cmd = m.syncFocus()
 			cmds = append(cmds, cmd)
 		case "enter":
@@ -2047,7 +2296,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "a":
 			// Trigger one-shot AI review for selected file
-			if m.focusedPane != PaneChat && !m.aiStreaming {
+			if m.focusedPane != PaneChat && !m.reviewBusy() {
+				if m.refreshing {
+					m.flashMsg = refreshBusyMsg
+					break
+				}
 				cmd = m.triggerAIReview()
 				if cmd != nil {
 					cmds = append(cmds, cmd)
@@ -2055,23 +2308,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "o":
 			// Refresh PR from origin (re-fetch metadata, refs, diffs)
-			if m.focusedPane == PaneFileList && !m.loading && !m.aiStreaming && m.pr != nil {
+			// in the background: no splash, the UI stays usable.
+			if m.focusedPane == PaneFileList && !m.loading && !m.refreshing && m.pr != nil {
+				if m.aiRunning() {
+					m.flashMsg = "AI is running — refresh once it is done"
+					break
+				}
 				m.refreshOldOid = m.pr.HeadRefOid
-				m.loading = true
-				m.loadingMsg = "Refreshing PR from origin..."
-				return m, tea.Batch(m.spinner.Tick, fetchPR(m.prNumber))
+				m.refreshing = true
+				return m, fetchPR(m.prNumber)
 			}
 		case "n":
 			// Jump to next unreviewed file
 			if m.focusedPane == PaneFileList || m.focusedPane == PaneDiff {
-				m.jumpToUnreviewed(1)
-				cmds = append(cmds, m.schedulePreview())
+				cmds = append(cmds, m.jumpToUnreviewed(1), m.schedulePreview())
 			}
 		case "p":
 			// Jump to previous unreviewed file
 			if m.focusedPane == PaneFileList || m.focusedPane == PaneDiff {
-				m.jumpToUnreviewed(-1)
-				cmds = append(cmds, m.schedulePreview())
+				cmds = append(cmds, m.jumpToUnreviewed(-1), m.schedulePreview())
 			}
 		case "ctrl+a":
 			m.showAIPanel = !m.showAIPanel
@@ -2095,9 +2350,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "?":
 			if m.focusedPane != PaneChat || m.aiPanelTab != tabChat {
 				m.showHelp = !m.showHelp
+				m.helpScroll = 0
 			}
 		case "m":
-			if m.focusedPane != PaneChat && !m.aiStreaming {
+			if m.focusedPane != PaneChat && !m.aiRunning() {
 				m.showModelPicker = true
 				// Pre-select current model
 				sections := m.modelPickerSections()
@@ -2113,7 +2369,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case "T":
-			if m.focusedPane != PaneChat && !m.aiStreaming {
+			if m.focusedPane != PaneChat && !m.aiRunning() {
 				m.showThemePicker = true
 				m.themeBeforePicker = currentTheme.ID
 				// Pre-select current theme
@@ -2137,37 +2393,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case "A":
-			// Force re-review: clear all caches and re-run
-			if m.focusedPane != PaneChat && !m.aiStreaming {
-				cmd = m.forceReReview()
-				if cmd != nil {
-					cmds = append(cmds, cmd)
+			// Force re-review of the whole PR, whatever is selected:
+			// asks first, the caches are cleared only on confirm.
+			if m.focusedPane != PaneChat && !m.reviewRunning {
+				if m.refreshing {
+					m.flashMsg = refreshBusyMsg
+					break
 				}
+				m.openConfirm(&confirmModal{action: confirmReReview})
 			}
 		case "ctrl+s":
-			// Submit review to GitHub (from any pane, as long as review exists)
-			if !m.aiStreaming && m.hasReview() {
-				m.showSubmitReview = true
-				m.submitReviewCursor = 0
+			// Submit review to GitHub (from any pane, as long as a
+			// synthesized review exists)
+			if !m.reviewRunning {
+				if m.canSubmitReview() {
+					m.showSubmitReview = true
+					m.submitReviewCursor = 0
+				} else {
+					m.flashMsg = "Nothing to submit"
+				}
 			}
 		}
 	}
 
 	switch m.focusedPane {
 	case PaneFileList:
-		if mm, ok := msg.(tea.MouseWheelMsg); ok {
-			// Wheel scroll on the file list — match the findings-pane
-			// behaviour so users get the same feel across panes. 3
-			// rows per tick is bubbles/viewport's default.
-			switch mm.Button {
-			case tea.MouseWheelUp:
-				m.fileTree.scroll(-3)
-				return m, nil
-			case tea.MouseWheelDown:
-				m.fileTree.scroll(3)
-				return m, nil
-			}
-		}
 		if km, ok := msg.(tea.KeyPressMsg); ok {
 			switch km.String() {
 			case "j", "down":
@@ -2175,6 +2425,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, m.schedulePreview())
 			case "k", "up":
 				m.fileTree.moveUp()
+				cmds = append(cmds, m.schedulePreview())
+			case "pgdown":
+				m.fileTree.moveBy(m.fileTree.height)
+				cmds = append(cmds, m.schedulePreview())
+			case "pgup":
+				m.fileTree.moveBy(-m.fileTree.height)
+				cmds = append(cmds, m.schedulePreview())
+			case "home":
+				m.fileTree.moveBy(-len(m.fileTree.flat))
+				cmds = append(cmds, m.schedulePreview())
+			case "end":
+				m.fileTree.moveBy(len(m.fileTree.flat))
 				cmds = append(cmds, m.schedulePreview())
 			case "l", "right":
 				// Expand dir or select file
@@ -2208,7 +2470,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.fileTree.selectedIsDir() {
 					m.fileTree.toggle()
 				} else {
-					cmd = m.toggleReviewStatus()
+					cmd = m.toggleReviewStatus(m.fileTree.selectedPath())
 					if cmd != nil {
 						cmds = append(cmds, cmd)
 					}
@@ -2216,6 +2478,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "r":
 				m.fileTree.toggleHideReviewed()
 				m.syncLayout()
+				// If the shown file was hidden, the cursor moved: show its file.
+				cmds = append(cmds, m.previewCurrentFile())
 			}
 		}
 	case PaneDiff:
@@ -2255,23 +2519,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					cmds = append(cmds, m.renderActiveAIView())
 					return m, tea.Batch(cmds...)
 				}
+				// Task output opened from the Tasks tab: back to the list
+				if m.viewMode == viewModeTaskOutput && m.showAIPanel {
+					m.focusedPane = PaneChat
+					m.aiPanelTab = tabTasks
+					m.syncLayout()
+					return m, m.syncFocus()
+				}
 			case "c":
 				if m.hasFileSelected() && !m.commenting {
+					if reason := m.postBlockedReason(nil); reason != "" {
+						m.flashMsg = reason
+						return m, nil
+					}
 					info := m.getDiffCursorInfo()
 					if info.line > 0 {
 						m.commentLine = info.line
 						m.commentSide = info.side
 						m.commenting = true
+						m.commentDiscardArmed = false
 						m.commentInput.Reset()
 						m.commentInput.Focus()
 						m.syncLayout()
+						m.keepDiffCursorVisible()
 						return m, textarea.Blink
 					}
 				}
 			case "space":
-				// Toggle reviewed status for current file
+				// Toggle reviewed status for the file shown in the diff
 				if m.hasFileSelected() {
-					cmd = m.toggleReviewStatus()
+					cmd = m.toggleReviewStatus(m.selectedFile)
 					if cmd != nil {
 						cmds = append(cmds, cmd)
 					}
@@ -2292,6 +2569,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.diffCursor = savedCursor
 					return m, nil
 				}
+			case "b":
+				// Blame, toggled above: not also the viewport's page up
+				return m, tea.Batch(cmds...)
+			case "]", "[":
+				// Next / previous hunk
+				dir := 1
+				if km.String() == "[" {
+					dir = -1
+				}
+				return m, m.jumpToHunk(dir)
+			case "}", "{":
+				// Next / previous finding
+				dir := 1
+				if km.String() == "{" {
+					dir = -1
+				}
+				return m, m.jumpToNextFinding(dir)
 			case "j", "down":
 				m.moveDiffCursor(1)
 				return m, nil
@@ -2395,24 +2689,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// Publish selected finding as GitHub line comment
 					if m.reviewCursor >= 0 && m.reviewCursor < len(m.reviewFindings) {
 						f := m.reviewFindings[m.reviewCursor]
-						m.confirmOverlay = &confirmModal{
+						m.openConfirm(&confirmModal{
 							action:  confirmPublishComment,
 							finding: &f,
-						}
+						})
 					}
 					return m, nil
 				case "C":
 					// Publish ALL findings as a GitHub Review (batch)
-					m.confirmOverlay = m.newBatchReviewModal()
+					m.openConfirm(m.newBatchReviewModal())
 					return m, nil
 				case "g":
 					// Post selected finding as general PR comment
 					if m.reviewCursor >= 0 && m.reviewCursor < len(m.reviewFindings) {
 						f := m.reviewFindings[m.reviewCursor]
-						m.confirmOverlay = &confirmModal{
+						m.openConfirm(&confirmModal{
 							action:  confirmPRComment,
 							finding: &f,
-						}
+						})
 					}
 					return m, nil
 				case "|":
@@ -2440,14 +2734,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case "space":
 					// Toggle resolved status for selected finding
 					if m.reviewCursor >= 0 && m.reviewCursor < len(m.reviewFindings) {
-						m.reviewFindings[m.reviewCursor].Resolved = !m.reviewFindings[m.reviewCursor].Resolved
+						f := m.reviewFindings[m.reviewCursor]
+						m.setFindingResolved(f, !f.Resolved)
 						cmds = append(cmds, m.rerenderReviewWithCursor())
 					}
 					return m, tea.Batch(cmds...)
 				case "f":
 					// Fix with OpenCode
 					if m.reviewCursor >= 0 && m.reviewCursor < len(m.reviewFindings) {
-						if hasRunningTaskForFinding(m.tasks, m.reviewCursor) {
+						if hasRunningTaskForFinding(m.tasks, findingKey(m.reviewFindings[m.reviewCursor])) {
 							cmds = append(cmds, m.setFlash("Already running for this finding"))
 							return m, tea.Batch(cmds...)
 						}
@@ -2475,21 +2770,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					return m, nil
 				case "enter":
-					// View task output in diff pane
+					// View task output in diff pane, focused so it scrolls
+					// (Esc there returns here)
 					if m.taskCursor >= 0 && m.taskCursor < len(m.tasks) {
 						m.viewTaskOutput(m.tasks[m.taskCursor].ID)
+						m.focusedPane = PaneDiff
+						return m, m.syncFocus()
 					}
 					return m, nil
 				case "d":
-					// Cancel running task
+					// Cancel running task, after a confirm
 					if m.taskCursor >= 0 && m.taskCursor < len(m.tasks) {
 						t := m.tasks[m.taskCursor]
 						if t.GetStatus() == TaskRunning {
-							cancelTask(t, m.opencodeMgr)
-							cmds = append(cmds, m.setFlash("Task cancelled"))
+							m.openConfirm(&confirmModal{action: confirmCancelTask, task: t})
 						}
 					}
-					return m, tea.Batch(cmds...)
+					return m, nil
 				case "x":
 					// Remove completed/failed/cancelled task
 					if m.taskCursor >= 0 && m.taskCursor < len(m.tasks) {
@@ -2524,14 +2821,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				cmds = append(cmds, cmd)
 			case "ctrl+k":
-				m.clearChat()
+				// Only the Chat tab shows the chat it would clear
+				if m.aiPanelTab == tabChat {
+					m.clearChat()
+				}
 			case "]", "[":
 				// Cycle between Review, Tasks, and Chat sub-tabs. On the
 				// Chat tab the brackets cycle only while the input is
 				// empty; once a message is being typed they are text, so
 				// "[" / "]" can still appear in a chat message.
 				canCycle := m.hasReview() || len(m.tasks) > 0
-				typing := m.aiPanelTab == tabChat && !m.aiStreaming &&
+				typing := m.aiPanelTab == tabChat && !m.chatStreaming() &&
 					(m.chatInput.Value() != "" || !canCycle)
 				if typing {
 					m.chatInput, cmd = m.chatInput.Update(msg)
@@ -2548,13 +2848,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			default:
 				// Only allow text input on the Chat tab, and not while AI is streaming
-				if m.aiPanelTab == tabChat && !m.aiStreaming {
+				if m.aiPanelTab == tabChat && !m.chatStreaming() {
 					m.chatInput, cmd = m.chatInput.Update(msg)
 					cmds = append(cmds, cmd)
 				}
 			}
 		} else {
-			// Mouse/resize events: route scroll to the visible viewport.
+			// Other events (the wheel is routed by mouseWheel): to the
+			// visible viewport.
 			if m.aiPanelTab == tabReview {
 				m.reviewViewport, cmd = m.reviewViewport.Update(msg)
 			} else if m.aiPanelTab == tabChat {
@@ -2576,6 +2877,14 @@ func (m *Model) sendChatMessage() tea.Cmd {
 	if text == "" || m.aiClient == nil || program == nil {
 		return nil
 	}
+	key := m.chatKey()
+	if m.chatRuns[key] != nil {
+		return nil // one reply in flight per chat
+	}
+	if m.refreshing {
+		m.flashMsg = refreshBusyMsg // the question stays in the input
+		return nil
+	}
 
 	// Auto-switch to Chat tab when sending a message
 	m.aiPanelTab = tabChat
@@ -2586,10 +2895,10 @@ func (m *Model) sendChatMessage() tea.Cmd {
 
 	// Add user message to state
 	userMsg := state.Message{Role: "user", Content: text}
-	m.appendMessageToState(userMsg)
+	m.appendMessageTo(key, userMsg)
 
 	// Build conversation history for AI
-	messages := m.buildAIMessages()
+	messages := m.chatMessages(key)
 
 	// Determine system prompt — keep instructions-only, diff context is in messages
 	systemPrompt := m.getSystemPrompt()
@@ -2598,61 +2907,105 @@ func (m *Model) sendChatMessage() tea.Cmd {
 	// in the first user message position so the AI has it.
 	aiMessages := m.buildAIMessagesWithContext(messages)
 
-	// Start streaming
-	m.aiStreaming = true
-	m.aiStreamBuffer = ""
-	m.aiChatHistoryCache = "" // invalidate so it's rebuilt on first tick
-
-	// Render chat with the new user message and streaming indicator
-	m.updateChatViewWithStream()
-
-	// User-cancellable parent context. Esc fires parentCancel via
-	// aiCancelFn. Per-call HTTP timeouts (provider RequestTimeout)
-	// + RetryTransient now handle stalls at the HTTP layer; the
-	// previous IdleWatch watchdog has been retired.
-	ctx, parentCancel := context.WithCancel(context.Background())
-	m.aiCancelFn = parentCancel
-
 	// Use chat thinking budget (lower than review for responsiveness)
-	if tbs, ok := m.aiClient.(ai.ThinkingBudgetSetter); ok {
-		models, _ := config.LoadModels()
-		if mi, ok2 := m.aiClient.(ai.ModelInfo); ok2 {
-			mcfg := config.GetModelConfig(models, mi.ModelName())
-			tbs.SetThinkingBudget(mcfg.ThinkingBudget.Chat)
-		}
-	}
-
-	return tea.Batch(m.spinner.Tick, streamAIChat(m.aiClient, ctx, systemPrompt, aiMessages, program, parentCancel))
+	return m.startChatRun(key, systemPrompt, aiMessages, false)
 }
 
-func (m *Model) appendMessageToState(msg state.Message) {
+// chatKey names the chat the AI panel shows: the selected file's, or
+// "" for the PR-wide chat when no file is open.
+func (m *Model) chatKey() string {
+	if m.viewMode != viewModeFile {
+		return ""
+	}
+	return m.selectedFile
+}
+
+// chatStreaming reports whether the chat on screen has a reply in
+// flight. It drives everything per-chat: the "Chat" spinner title, the
+// hidden input, the send guard, Esc.
+func (m *Model) chatStreaming() bool {
+	return m.chatRuns[m.chatKey()] != nil
+}
+
+// aiRunning reports whether any AI run is in flight: a chat reply in
+// any chat, or the PR-wide review. Guards actions that would change
+// what those runs depend on (refreshing the PR state, switching
+// models).
+func (m *Model) aiRunning() bool {
+	return m.reviewRunning || len(m.chatRuns) > 0
+}
+
+// startChatRun starts a streamed AI reply in chat key. The caller has
+// checked that key has no run in flight; runs of other chats keep
+// going. review selects the review thinking budget over the chat one.
+func (m *Model) startChatRun(key, systemPrompt string, aiMessages []ai.Message, review bool) tea.Cmd {
+	// User-cancellable parent context. Esc fires cancel via the run.
+	// Per-call HTTP timeouts (provider RequestTimeout) + RetryTransient
+	// handle stalls at the HTTP layer.
+	ctx, cancel := context.WithCancel(context.Background())
+	m.chatReqSeq++
+	run := &chatRun{reqID: m.chatReqSeq, cancel: cancel}
+	m.chatRuns[key] = run
+
+	if key == m.chatKey() {
+		// The input hides while this chat streams; render the chat
+		// with the new user message and the streaming indicator.
+		m.syncLayout()
+		m.updateChatViewOnly()
+	}
+
+	ctx = m.withThinkingBudget(ctx, review)
+	return tea.Batch(m.spinner.Tick, streamAIChat(m.aiClient, ctx, systemPrompt, aiMessages, program, key, run.reqID, cancel))
+}
+
+// withThinkingBudget returns ctx carrying the current model's review or
+// chat thinking budget. Passed per call so concurrent runs each keep
+// their own budget.
+func (m *Model) withThinkingBudget(ctx context.Context, review bool) context.Context {
+	mi, ok := m.aiClient.(ai.ModelInfo)
+	if !ok {
+		return ctx
+	}
+	models, _ := config.LoadModels()
+	budgets := config.GetModelConfig(models, mi.ModelName()).ThinkingBudget
+	if review {
+		return ai.WithThinkingBudget(ctx, m.aiClient, budgets.Review)
+	}
+	return ai.WithThinkingBudget(ctx, m.aiClient, budgets.Chat)
+}
+
+// cancelChatRun cancels chat key's run and saves what it streamed so
+// far, marked [cancelled], as the reply. The run is dropped at once, so
+// its late messages are stale and a new run can start right away.
+func (m *Model) cancelChatRun(key string) tea.Cmd {
+	run := m.chatRuns[key]
+	if run == nil {
+		return nil
+	}
+	run.cancel()
+	delete(m.chatRuns, key)
+	return m.saveAIResponseTo(key, strings.TrimSpace(run.text+"\n\n[cancelled]"))
+}
+
+// appendMessageTo appends msg to chat key's history.
+func (m *Model) appendMessageTo(key string, msg state.Message) {
 	if m.reviewState == nil {
 		return
 	}
-
-	if m.viewMode != viewModeFile {
-		// Global chat
-		m.reviewState.GlobalChat = append(m.reviewState.GlobalChat, msg)
-	} else {
-		fs, ok := m.reviewState.Files[m.selectedFile]
-		if !ok {
-			fs = &state.FileState{Status: state.StatusUnreviewed}
-			m.reviewState.Files[m.selectedFile] = fs
-		}
-		fs.Chat = append(fs.Chat, msg)
-	}
+	m.reviewState.AppendChat(key, msg)
 }
 
-func (m *Model) buildAIMessages() []state.Message {
+// chatMessages returns chat key's history.
+func (m *Model) chatMessages(key string) []state.Message {
 	if m.reviewState == nil {
 		return nil
 	}
 
-	if m.viewMode != viewModeFile {
+	if key == "" {
 		return m.reviewState.GlobalChat
 	}
 
-	if fs, ok := m.reviewState.Files[m.selectedFile]; ok {
+	if fs, ok := m.reviewState.Files[key]; ok {
 		return fs.Chat
 	}
 	return nil
@@ -2672,35 +3025,57 @@ func (m *Model) getSystemPrompt() string {
 	if m.viewMode != viewModeFile {
 		return m.withInstructions(ai.ChatPrompt)
 	}
-	// Use ReviewFilePrompt for file-level chats — keeps the reviewer persona
-	// consistent across initial review and follow-up questions.
-	return m.withInstructions(ai.ReviewFilePrompt)
+	// Questions typed in a file chat get answers, not a review, even
+	// after an `a` review there; `a` itself uses ReviewFilePrompt
+	// (triggerAIReview).
+	return m.withInstructions(ai.ChatPrompt + "\n" + ai.ChatFilePrompt)
 }
 
-// buildAIMessagesWithContext converts state messages to AI messages,
-// injecting diff context as the first message if not already present.
-func (m *Model) buildAIMessagesWithContext(messages []state.Message) []ai.Message {
-	aiMessages := make([]ai.Message, 0, len(messages)+1)
+// prContextHeading opens the PR context that a file chat's first
+// message carries; ReviewFilePrompt refers to it as the PR Context
+// section.
+const prContextHeading = "## PR Context\n"
 
-	// For file-level chats, check if diff context is already in the first message
-	// (from triggerAIReview). If not, inject it as a system-context user message.
+// prContext returns the PR context for a file chat's first message:
+// the PR metadata (number, title, description, base → head) and the
+// cached PR brief, if any. "" without a PR.
+func (m *Model) prContext() string {
+	if m.pr == nil {
+		return ""
+	}
+	ctx := prContextHeading + review.BuildPRMeta(m.pr)
+	if m.reviewState != nil {
+		if brief, _ := m.reviewState.GetPRBrief(); brief != "" {
+			ctx += brief + "\n"
+		}
+	}
+	return ctx
+}
+
+// hasFileContext reports whether a file chat's first message already
+// gives the AI the file's context: an `a` review request (PR context,
+// then the diff or the large-diff hint), or one saved before review
+// requests carried PR context (the diff only).
+func hasFileContext(content string) bool {
+	return strings.HasPrefix(content, prContextHeading) || strings.Contains(content, "```diff")
+}
+
+// buildAIMessagesWithContext converts state messages to AI messages.
+// A file chat opened by a typed question first gets the PR context
+// and the file's path, never its diff: only a review request (`a`)
+// sends the diff, and questions fetch it with tools when needed.
+func (m *Model) buildAIMessagesWithContext(messages []state.Message) []ai.Message {
+	aiMessages := make([]ai.Message, 0, len(messages)+2)
+
+	// A review request opening the chat carries its own context
+	// (triggerAIReview).
 	needsContext := m.hasFileSelected() && len(messages) > 0
 	if needsContext {
 		first := messages[0]
-		if first.Role == "user" && !strings.Contains(first.Content, "```diff") {
-			// Inject diff context before the conversation
-			diff := m.rawDiffs[m.selectedFile]
-			if diff != "" {
-				var meta strings.Builder
-				if m.pr != nil {
-					meta.WriteString(fmt.Sprintf("PR #%d: %s\n", m.pr.Number, m.pr.Title))
-					meta.WriteString(fmt.Sprintf("Base: %s → Head: %s\n\n", m.pr.BaseRefName, m.pr.HeadRefName))
-				}
-				contextMsg := fmt.Sprintf("%sHere is the diff for `%s`:\n\n```diff\n%s\n```\n\nI'll be asking questions about this file.",
-					meta.String(), m.selectedFile, diff)
-				aiMessages = append(aiMessages, ai.Message{Role: "user", Content: contextMsg})
-				aiMessages = append(aiMessages, ai.Message{Role: "assistant", Content: "I've reviewed the diff. What would you like to know?"})
-			}
+		if first.Role == "user" && !hasFileContext(first.Content) {
+			contextMsg := m.prContext() + fmt.Sprintf("I'll be asking questions about `%s`.", m.selectedFile)
+			aiMessages = append(aiMessages, ai.Message{Role: "user", Content: contextMsg})
+			aiMessages = append(aiMessages, ai.Message{Role: "assistant", Content: "Got it. What would you like to know?"})
 		}
 	}
 
@@ -2713,20 +3088,26 @@ func (m *Model) buildAIMessagesWithContext(messages []state.Message) []ai.Messag
 	return aiMessages
 }
 
-func (m *Model) saveAIResponse(response string) tea.Cmd {
-	if m.reviewState == nil {
+// saveAIResponseTo saves response as the assistant reply in chat key —
+// the chat the run started in, whichever chat is on screen now — and
+// redraws that chat if it is the one shown. Call it after the run has
+// left chatRuns: the input reappears, so the layout is recomputed.
+func (m *Model) saveAIResponseTo(key, response string) tea.Cmd {
+	if m.reviewState != nil {
+		assistantMsg := state.Message{Role: "assistant", Content: response}
+		m.appendMessageTo(key, assistantMsg)
+
+		// Persist to disk
+		if err := state.Save(m.reviewState); err != nil {
+			log.Printf("Warning: failed to save chat state: %v", err)
+		}
+	}
+
+	if key != m.chatKey() {
 		return nil
 	}
-
-	assistantMsg := state.Message{Role: "assistant", Content: response}
-	m.appendMessageToState(assistantMsg)
-
-	// Persist to disk
-	if err := state.Save(m.reviewState); err != nil {
-		log.Printf("Warning: failed to save chat state: %v", err)
-	}
-
 	// Re-render the active view
+	m.syncLayout()
 	return m.renderActiveAIView()
 }
 
@@ -2749,19 +3130,23 @@ func (m *Model) saveReview(review *state.AIReview) {
 	}
 }
 
+// clearChat clears the shown chat on the second Ctrl+K in a row; the
+// first only asks, so a stray Ctrl+K can't wipe a conversation.
 func (m *Model) clearChat() {
-	if m.reviewState == nil || m.aiStreaming {
+	if m.reviewState == nil || m.chatStreaming() || len(m.chatMessages(m.chatKey())) == 0 {
+		m.chatClearArmed = false
 		return
 	}
-
-	if m.viewMode != viewModeFile {
-		m.reviewState.GlobalChat = nil
-	} else {
-		if fs, ok := m.reviewState.Files[m.selectedFile]; ok {
-			fs.Chat = nil
-			m.reviewState.Files[m.selectedFile] = fs
-		}
+	if !m.chatClearArmed || m.chatClearKey != m.chatKey() {
+		// Armed on another chat (switched without a key): ask again
+		m.chatClearArmed = true
+		m.chatClearKey = m.chatKey()
+		m.flashMsg = "Ctrl+K again to clear chat"
+		return
 	}
+	m.chatClearArmed = false
+
+	m.reviewState.ClearChat(m.chatKey())
 
 	if err := state.Save(m.reviewState); err != nil {
 		log.Printf("Warning: failed to save state after clearing chat: %v", err)
@@ -2771,73 +3156,59 @@ func (m *Model) clearChat() {
 	m.chatViewport.GotoTop()
 }
 
-// updateChatViewWithStream is the dispatcher for streaming AI panel
-// updates. It routes review-phase content to reviewViewport and chat
-// content to chatViewport so the two viewports stay independent —
-// chat history isn't clobbered by a review stream and a streaming
-// review doesn't disturb chat state.
-//
-// The function name is kept (rather than renamed to a more neutral
-// "updateAIStream") so the dozen-plus call sites stay surgical; the
-// in-function dispatch keeps the routing logic in one place.
-func (m *Model) updateChatViewWithStream() {
-	// Either signal can mark the current stream as a review: the legacy
-	// aiReviewPhase string (set by AIReviewInit/AOI/Synthesis msgs) or
-	// the new phase tracker (which starts as soon as any phase event
-	// arrives, including discovery/classify before AOI/batch fire).
-	// Without the tracker check, the brief Discovery window before
-	// AOI/batch starts routes review traffic into chatViewport.
-	if m.aiReviewPhase != "" || m.reviewProgress.IsActive() {
-		m.updateReviewViewWithStream()
+// updateChatViewOnly renders the shown chat's transcript and its live
+// reply into chatViewport. Only the shown chat's own run is drawn;
+// a no-op when that chat has no run in flight.
+func (m *Model) updateChatViewOnly() {
+	key := m.chatKey()
+	run := m.chatRuns[key]
+	if run == nil {
 		return
 	}
-	m.updateChatViewOnly()
-}
-
-// updateChatViewOnly renders the chat transcript + active chat stream
-// into chatViewport. Used when no review phase is active.
-func (m *Model) updateChatViewOnly() {
 	var b strings.Builder
 
 	// Use cached rendered prefix of completed messages (built once when streaming starts)
 	// instead of re-rendering markdown on every 33ms tick.
-	if m.aiChatHistoryCache == "" {
+	if run.historyCache == "" {
 		// Build and cache the rendered history
-		messages := m.buildAIMessages()
+		messages := m.chatMessages(key)
 		var hb strings.Builder
 		for _, msg := range messages {
 			switch msg.Role {
 			case "user":
 				hb.WriteString(styleAccentBlueBold.Render("You") + "\n")
-				hb.WriteString(wrapStyled(styleTextSecondary, msg.Content, m.chatViewport.Width()-2) + "\n\n")
+				hb.WriteString(wrapStyled(styleTextSecondary, msg.Shown(), m.chatViewport.Width()-2) + "\n\n")
 			case "assistant":
 				hb.WriteString(styleAccentMauveBold.Render("AI") + "\n")
 				hb.WriteString(renderMarkdown(msg.Content, m.chatViewport.Width()-2) + "\n\n")
 			}
 		}
-		m.aiChatHistoryCache = hb.String()
+		run.historyCache = hb.String()
 	}
-	b.WriteString(m.aiChatHistoryCache)
+	b.WriteString(run.historyCache)
 
 	// Render streaming AI response (chat reply)
-	if m.aiStreaming || m.aiStreamBuffer != "" {
-		b.WriteString(styleAccentMauveBold.Render("AI") + "\n")
-		if m.aiStreamBuffer == "" {
-			b.WriteString(styleTextMuted.Render("thinking...") + "\n")
-		} else {
-			b.WriteString(m.aiStreamBuffer)
-			if m.aiStreaming {
-				b.WriteString(styleAccentBlue.Render("▊"))
-			}
-			b.WriteString("\n")
-		}
+	b.WriteString(styleAccentMauveBold.Render("AI") + "\n")
+	if run.buffer == "" {
+		b.WriteString(styleTextMuted.Render("thinking...") + "\n")
+	} else {
+		b.WriteString(run.buffer)
+		b.WriteString(styleAccentBlue.Render("▊"))
+		b.WriteString("\n")
 	}
 
-	// Only auto-scroll if the user was already at the bottom.
-	// This lets users scroll up to read earlier messages during streaming.
-	wasAtBottom := m.chatViewport.AtBottom()
-	m.chatViewport.SetContent(b.String())
-	if wasAtBottom {
+	m.setChatContent(key, b.String())
+}
+
+// setChatContent puts chat key's transcript in chatViewport. A chat
+// that was not on screen opens at the bottom (latest messages). The
+// same chat redrawn stays pinned to the bottom if the user was there,
+// and keeps their scroll position if they had scrolled up to read.
+func (m *Model) setChatContent(key, content string) {
+	follow := key != m.chatViewKey || m.chatViewport.AtBottom()
+	m.chatViewKey = key
+	m.chatViewport.SetContent(content)
+	if follow {
 		m.chatViewport.GotoBottom()
 	}
 }
@@ -2864,7 +3235,7 @@ func (m *Model) updateReviewViewWithStream() {
 	switch {
 	case m.reviewProgress.IsActive():
 		body = m.renderReviewProgressView(m.reviewViewport.Width())
-	case m.aiStreaming:
+	case m.reviewRunning:
 		body = styleTextMuted.Render("thinking...") + "\n"
 	}
 
@@ -2911,20 +3282,18 @@ func (m Model) hasReview() bool {
 
 // renderAIPanelTitle builds the AI panel title with tab indicators and streaming status.
 func (m Model) renderAIPanelTitle(maxWidth int) string {
-	// During streaming, show review progress or a chat spinner instead
-	// of the tab indicators. The tracker is the authoritative "is this
-	// a review run" signal — it's set in triggerAIReview before any
-	// pipeline event arrives, so we route correctly even during the
-	// pre-batch phases (discovery / classify / AOI) when
-	// aiReviewBatches is still empty.
-	if m.aiStreaming {
-		if m.reviewProgress.IsActive() || len(m.aiReviewBatches) > 0 {
-			if len(m.aiReviewBatches) > 0 {
-				return m.renderReviewProgress(maxWidth)
-			}
-			return styleAccentBlueBold.Render("Reviewing ") + m.spinner.View()
-		}
+	// During streaming, show a chat spinner or review progress instead
+	// of the tab indicators. The chat spinner is per chat: it shows
+	// only while the chat on screen has a reply in flight, and wins
+	// over the PR-wide review, which otherwise shows from any view.
+	if m.chatStreaming() {
 		return styleAccentBlueBold.Render("Chat ") + m.spinner.View()
+	}
+	if m.reviewRunning {
+		if len(m.aiReviewBatches) > 0 {
+			return m.renderReviewProgress(maxWidth)
+		}
+		return styleAccentBlueBold.Render("Reviewing ") + m.spinner.View()
 	}
 
 	// If no review exists and no tasks, just show "Chat" — no tabs needed
@@ -3352,11 +3721,41 @@ func (m *Model) actionsRowCount() int {
 
 const flashDismissDelay = 3 * time.Second
 
+// flashErrDismissDelay is how long an error flash stays up when the
+// user doesn't dismiss it with Esc.
+const flashErrDismissDelay = 12 * time.Second
+
 // setFlash sets the flash message and returns a command that auto-dismisses it.
+// A new status replaces an error flash still showing.
 func (m *Model) setFlash(msg string) tea.Cmd {
 	m.flashMsg = msg
+	m.flashErr = ""
+	return m.flashTimer()
+}
+
+// flashTimer starts the timeout of the flash now showing.
+func (m *Model) flashTimer() tea.Cmd {
+	m.flashSeq++
+	seq := m.flashSeq
 	return tea.Tick(flashDismissDelay, func(time.Time) tea.Msg {
-		return flashDismissMsg{}
+		return flashDismissMsg{seq: seq}
+	})
+}
+
+// setErrorFlash flashes msg as an error: in the error color, kept
+// through key presses until Esc or flashErrDismissDelay.
+func (m *Model) setErrorFlash(msg string) tea.Cmd {
+	m.flashMsg = ""
+	m.flashErr = msg
+	return m.errorFlashTimer()
+}
+
+// errorFlashTimer starts the timeout of the error flash now showing.
+func (m *Model) errorFlashTimer() tea.Cmd {
+	m.flashErrSeq++
+	seq := m.flashErrSeq
+	return tea.Tick(flashErrDismissDelay, func(time.Time) tea.Msg {
+		return flashErrDismissMsg{seq: seq}
 	})
 }
 
@@ -3387,21 +3786,40 @@ func (m *Model) executeConfirmAction() tea.Cmd {
 		return fetchPR(m.prNumber)
 	}
 
+	if modal.action == confirmCancelTask {
+		if modal.task != nil && modal.task.GetStatus() == TaskRunning {
+			cancelTask(modal.task, m.opencodeMgr)
+			return m.setFlash("Task cancelled")
+		}
+		return nil
+	}
+
+	if modal.action == confirmQuit {
+		return tea.Quit
+	}
+
 	if m.pr == nil {
+		return nil
+	}
+	if reason := m.postBlockedReason(modal); reason != "" {
+		m.flashMsg = reason
 		return nil
 	}
 
 	switch modal.action {
 	case confirmPublishComment:
 		if modal.finding != nil {
+			m.startGitHubWrite(*modal.finding)
 			return publishFindingAsComment(m.prNumber, m.pr.HeadRefOid, *modal.finding, m.anchorDiffs)
 		}
 	case confirmBatchReview:
 		if len(modal.findings) > 0 {
+			m.startGitHubWrite(modal.findings...)
 			return publishBatchReview(m.prNumber, m.pr.HeadRefOid, m.batchReviewOutput(modal.findings), modal.plan)
 		}
 	case confirmPRComment:
 		if modal.finding != nil {
+			m.startGitHubWrite(*modal.finding)
 			return postFindingAsPRComment(m.prNumber, *modal.finding)
 		}
 	case confirmPipe:
@@ -3412,6 +3830,8 @@ func (m *Model) executeConfirmAction() tea.Cmd {
 		if modal.finding != nil {
 			return m.spawnFixTask(*modal.finding)
 		}
+	case confirmReReview:
+		return m.forceReReview()
 	}
 	return nil
 }
@@ -3428,11 +3848,11 @@ func (m *Model) executeActionMenuItem(idx int) {
 	case idx == 0: // Fix with OpenCode
 		m.confirmOverlay = &confirmModal{action: confirmFixWithOpenCode, finding: &f}
 	case idx == 1: // Post as line comment
-		m.confirmOverlay = &confirmModal{action: confirmPublishComment, finding: &f}
+		m.openConfirm(&confirmModal{action: confirmPublishComment, finding: &f})
 	case idx == 2: // Post ALL as review
-		m.confirmOverlay = m.newBatchReviewModal()
+		m.openConfirm(m.newBatchReviewModal())
 	case idx == 3: // Post as PR comment
-		m.confirmOverlay = &confirmModal{action: confirmPRComment, finding: &f}
+		m.openConfirm(&confirmModal{action: confirmPRComment, finding: &f})
 	default:
 		// Pipe targets (idx-4 maps to pipeTargets index)
 		pipeIdx := idx - 4
@@ -3459,11 +3879,11 @@ func (m *Model) executeActionMenuByKey(key string) bool {
 	case "f":
 		m.confirmOverlay = &confirmModal{action: confirmFixWithOpenCode, finding: &f}
 	case "c":
-		m.confirmOverlay = &confirmModal{action: confirmPublishComment, finding: &f}
+		m.openConfirm(&confirmModal{action: confirmPublishComment, finding: &f})
 	case "C":
-		m.confirmOverlay = m.newBatchReviewModal()
+		m.openConfirm(m.newBatchReviewModal())
 	case "g":
-		m.confirmOverlay = &confirmModal{action: confirmPRComment, finding: &f}
+		m.openConfirm(&confirmModal{action: confirmPRComment, finding: &f})
 	default:
 		// Check numeric keys for pipe targets (1-indexed)
 		if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
@@ -3499,14 +3919,53 @@ func countRunningTasks(tasks []*Task) int {
 	return n
 }
 
+// runningWork lists what quitting would cut off: AI chat replies, the
+// PR review, running OpenCode tasks and a GitHub write in flight.
+func (m *Model) runningWork() []string {
+	var work []string
+	keys := make([]string, 0, len(m.chatRuns))
+	for k := range m.chatRuns {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if k == "" {
+			work = append(work, "AI chat: PR")
+		} else {
+			work = append(work, "AI chat: "+k)
+		}
+	}
+	if m.reviewRunning {
+		work = append(work, "PR review")
+	}
+	for _, t := range m.tasks {
+		if t.GetStatus() == TaskRunning {
+			work = append(work, "OpenCode task: "+t.Title)
+		}
+	}
+	if m.githubPosting {
+		work = append(work, "GitHub post")
+	}
+	return work
+}
+
+// quit quits, after a confirm when work is still running.
+func (m *Model) quit() tea.Cmd {
+	if work := m.runningWork(); len(work) > 0 {
+		m.openConfirm(&confirmModal{action: confirmQuit, running: work})
+		return nil
+	}
+	return tea.Quit
+}
+
 // spawnFixTask creates a new task for the given finding and launches it.
 // Returns a tea.Cmd that sets the flash message (actual spawning is async via program.Send).
 func (m *Model) spawnFixTask(f state.ReviewFinding) tea.Cmd {
 	if program == nil {
-		return m.setFlash("Error: program not initialized")
+		return m.setErrorFlash("Error: program not initialized")
 	}
 	if m.opencodeMgr == nil {
-		return m.setFlash("Error: OpenCode manager not initialized")
+		return m.setErrorFlash("Error: OpenCode manager not initialized")
 	}
 	if countRunningTasks(m.tasks) >= maxConcurrentTasks {
 		return m.setFlash(fmt.Sprintf("Too many running tasks (max %d) — wait for one to finish", maxConcurrentTasks))
@@ -3524,7 +3983,7 @@ func (m *Model) spawnFixTask(f state.ReviewFinding) tea.Cmd {
 		mgr := m.opencodeMgr
 		go func() {
 			if err := mgr.Start(context.Background()); err != nil {
-				program.Send(TaskDoneMsg{ID: -1, Err: fmt.Errorf("server start: %v", err)})
+				program.Send(TaskDoneMsg{ID: -1, Err: err})
 				return
 			}
 			// Retry the spawn now that server is up
@@ -3536,7 +3995,7 @@ func (m *Model) spawnFixTask(f state.ReviewFinding) tea.Cmd {
 	task := &Task{
 		ID:         m.taskNextID,
 		Title:      taskTitle(f),
-		FindingIdx: m.reviewCursor,
+		FindingKey: findingKey(f),
 		Finding:    f,
 		StartedAt:  time.Now(),
 	}
@@ -3617,8 +4076,28 @@ func (m *Model) toggleActionsExpand() tea.Cmd {
 	return nil
 }
 
+// reviewTarget is the file `a` reviews, or "" for the PR-wide review:
+// the file the diff pane shows. Not the tree cursor (its preview may
+// not have loaded yet) nor a file left selected under the Task Output
+// view: the review would run in a chat that is not on screen.
+func (m *Model) reviewTarget() string {
+	if m.hasFileSelected() {
+		return m.selectedFile
+	}
+	return ""
+}
+
+// reviewBusy reports whether the run `a` would start is already in
+// flight: the file's chat run, or the PR-wide review (one at a time).
+func (m *Model) reviewBusy() bool {
+	if path := m.reviewTarget(); path != "" {
+		return m.chatRuns[path] != nil
+	}
+	return m.reviewRunning
+}
+
 func (m *Model) triggerAIReview() tea.Cmd {
-	if m.aiClient == nil || program == nil || m.pr == nil {
+	if m.aiClient == nil || program == nil || m.pr == nil || m.reviewBusy() {
 		return nil
 	}
 
@@ -3629,65 +4108,10 @@ func (m *Model) triggerAIReview() tea.Cmd {
 	}
 
 	// Determine which file to review
-	path := m.selectedFile
-	if path == "" {
-		// If no file selected yet, use tree cursor
-		path = m.fileTree.selectedPath()
-	}
+	path := m.reviewTarget()
 
 	if path == "" {
-		// Overview mode — multi-pass PR review.
-		//
-		// Use review.BuildPRMeta so the prompt header is byte-for-byte
-		// identical to what `prr review` (headless) sends. Previously
-		// the TUI built its own header here via getAIContext() which
-		// also appended a "Files changed" listing + an overview hint
-		// prompt — that made the two paths feed the model different
-		// inputs and produce different outputs for the same PR.
-		prMeta := review.BuildPRMeta(m.pr)
-
-		// Clear the previous review so the streaming view takes precedence
-		if m.reviewState != nil {
-			// Do NOT clear the review, otherwise subsequent reviews will fail to show
-			// the cached review data because the review is immediately set to nil
-			// m.reviewState.Review = nil
-		}
-
-		// Start streaming on the Review tab. The user just pressed `a`
-		// expecting a review — render it where they're looking.
-		m.aiStreaming = true
-		m.aiPanelTab = tabReview
-		m.syncLayout()
-		m.aiStreamBuffer = ""
-		m.aiChatHistoryCache = ""
-		// Pre-Start the phase tracker so the very first View() after
-		// `a` shows the bounded phase list (all rows pending) instead
-		// of falling through to "thinking..." or the chat history.
-		// Otherwise the first ~hundred ms feel like the review tab is
-		// stuck on the previous chat content.
-		m.reviewProgress.Start(defaultReviewPhases())
-		m.updateChatViewWithStream()
-
-		// User-cancellable parent context. Esc fires parentCancel via
-		// aiCancelFn. Per-call HTTP timeouts + retry handle stalls.
-		ctx, parentCancel := context.WithCancel(context.Background())
-		m.aiCancelFn = parentCancel
-
-		// Ensure review thinking budget is active (chat may have lowered it)
-		if tbs, ok := m.aiClient.(ai.ThinkingBudgetSetter); ok {
-			models, _ := config.LoadModels()
-			if mi, ok2 := m.aiClient.(ai.ModelInfo); ok2 {
-				mcfg := config.GetModelConfig(models, mi.ModelName())
-				tbs.SetThinkingBudget(mcfg.ThinkingBudget.Review)
-			}
-		}
-
-		return tea.Batch(m.spinner.Tick, streamMultiPassReview(ctx, m.aiClient, m.aoiClient, m.pr, prMeta, m.rawDiffs, m.customInstructions, m.reviewState, m.parallelReviews, teaReporter{p: program}, m.pr.BaseRefName, m.pr.HeadRefName, m.aoiContextLines, m.repoRoot, parentCancel))
-	}
-
-	// Single file mode
-	if m.selectedFile != path {
-		m.selectedFile = path
+		return m.startPRReview()
 	}
 
 	// Skip files excluded by content filter (binary, generated, large)
@@ -3721,51 +4145,114 @@ func (m *Model) triggerAIReview() tea.Cmd {
 	// and avoids blowing context limits.
 	const largeDiffLines = 4000
 	diffLines := strings.Count(diff, "\n")
+	// The PR context and the diff (or the hint) go to the AI once per
+	// conversation. The diff is in the chat's first review request.
+	// The PR context is in this request when it opens the chat, else
+	// already in the chat: in the review request that opened it, or in
+	// the context buildAIMessagesWithContext puts before a typed first
+	// message (which has no diff).
+	history := m.chatMessages(path)
 	var userContent string
-	if diffLines > largeDiffLines {
+	if hasReviewRequest(history) {
+		userContent = fmt.Sprintf("Please review the changes to `%s`.", path)
+	} else if diffLines > largeDiffLines {
 		userContent = fmt.Sprintf(ai.HintLargeFileReview, path, diffLines)
 	} else {
 		userContent = fmt.Sprintf("Please review the changes to `%s`.\n\n```diff\n%s\n```", path, diff)
 	}
+	if len(history) == 0 {
+		userContent = m.prContext() + userContent
+	}
 
-	// Add to state
-	userStateMsg := state.Message{Role: "user", Content: userContent}
-	m.appendMessageToState(userStateMsg)
+	// Add to state. The chat shows a short line, not the whole diff;
+	// Content (kept, so later turns re-send it) is what the AI gets.
+	userStateMsg := state.Message{Role: "user", Content: userContent, Display: reviewRequestDisplay}
+	m.appendMessageTo(path, userStateMsg)
 
 	// Build full conversation history so the AI sees prior messages
-	messages := m.buildAIMessages()
+	messages := m.chatMessages(path)
 	aiMessages := m.buildAIMessagesWithContext(messages)
 
 	// Single-file review streams into the per-file Chat history, so
 	// route to the Chat tab — distinct from PR-level multi-pass review.
-	m.aiStreaming = true
+	// It is a turn of that file's chat run, like a sent message, with
+	// the review thinking budget (same depth as batch review).
 	m.aiPanelTab = tabChat
-	m.syncLayout()
-	m.aiStreamBuffer = ""
-	m.aiChatHistoryCache = "" // invalidate so it's rebuilt on first tick
-	m.updateChatViewWithStream()
-
-	// Idle watchdog: 240s of zero activity cancels the call. Esc still
-	// works as a user cancel via parentCancel.
-	ctx, parentCancel := context.WithCancel(context.Background())
-	m.aiCancelFn = parentCancel
-
-	// Use review thinking budget (same depth as batch review)
-	if tbs, ok := m.aiClient.(ai.ThinkingBudgetSetter); ok {
-		models, _ := config.LoadModels()
-		if mi, ok2 := m.aiClient.(ai.ModelInfo); ok2 {
-			mcfg := config.GetModelConfig(models, mi.ModelName())
-			tbs.SetThinkingBudget(mcfg.ThinkingBudget.Review)
-		}
-	}
-
-	return tea.Batch(m.spinner.Tick, streamAIChat(m.aiClient, ctx, systemPrompt, aiMessages, program, parentCancel))
+	return m.startChatRun(path, systemPrompt, aiMessages, true)
 }
 
-// forceReReview clears all cached batch findings and triggers a fresh PR review.
+// reviewRequestDisplay is what a file chat shows for an `a` review
+// request instead of its Content.
+const reviewRequestDisplay = "Review this file"
+
+// hasReviewRequest reports whether a file chat already holds an `a`
+// review request, which gave the AI the diff or the large-diff hint.
+func hasReviewRequest(messages []state.Message) bool {
+	for _, msg := range messages {
+		if msg.Role == "user" && msg.Display == reviewRequestDisplay {
+			return true
+		}
+	}
+	return false
+}
+
+// startPRReview starts the multi-pass PR review, whatever file is
+// selected. The caller has checked that one can start (AI client,
+// program, PR loaded, no PR review running).
+func (m *Model) startPRReview() tea.Cmd {
+	// Use review.BuildPRMeta so the prompt header is byte-for-byte
+	// identical to what `prr review` (headless) sends. Previously
+	// the TUI built its own header here via getAIContext() which
+	// also appended a "Files changed" listing + an overview hint
+	// prompt — that made the two paths feed the model different
+	// inputs and produce different outputs for the same PR.
+	prMeta := review.BuildPRMeta(m.pr)
+
+	// Clear the previous review so the streaming view takes precedence
+	if m.reviewState != nil {
+		// Do NOT clear the review, otherwise subsequent reviews will fail to show
+		// the cached review data because the review is immediately set to nil
+		// m.reviewState.Review = nil
+	}
+
+	// Start streaming on the Review tab. The user just pressed `a`
+	// expecting a review — render it where they're looking.
+	m.reviewRunning = true
+	m.aiPanelTab = tabReview
+	m.syncLayout()
+	// Pre-Start the phase tracker so the very first View() after
+	// `a` shows the bounded phase list (all rows pending) instead
+	// of falling through to "thinking..." or the chat history.
+	// Otherwise the first ~hundred ms feel like the review tab is
+	// stuck on the previous chat content.
+	m.reviewProgress.Start(defaultReviewPhases())
+	m.updateReviewViewWithStream()
+
+	// User-cancellable parent context. Esc fires parentCancel via
+	// reviewCancelFn. Per-call HTTP timeouts + retry handle stalls.
+	ctx, parentCancel := context.WithCancel(context.Background())
+	m.reviewCancelFn = parentCancel
+
+	// Review thinking budget, carried by this run's context
+	ctx = m.withThinkingBudget(ctx, true)
+
+	return tea.Batch(m.spinner.Tick, streamMultiPassReview(ctx, m.aiClient, m.aoiClient, m.pr, prMeta, m.rawDiffs, m.customInstructions, m.reviewState, m.parallelReviews, teaReporter{p: program}, m.pr.BaseRefName, m.pr.HeadRefName, m.aoiContextLines, m.repoRoot, parentCancel))
+}
+
+// forceReReview clears all cached batch findings and runs a fresh PR
+// review — always the PR-wide one, whatever file is selected. `A`
+// calls it only after the user confirms (confirmReReview); nothing is
+// cleared when no review can start.
 func (m *Model) forceReReview() tea.Cmd {
+	if m.aiClient == nil || program == nil || m.pr == nil || m.reviewRunning {
+		return nil
+	}
+	if !m.showAIPanel {
+		m.showAIPanel = true
+		m.syncLayout()
+	}
 	if m.reviewState == nil {
-		return m.triggerAIReview()
+		return m.startPRReview()
 	}
 
 	// Clear all per-file caches and PR-level review (thread-safe)
@@ -3779,8 +4266,8 @@ func (m *Model) forceReReview() tea.Cmd {
 		log.Printf("Warning: failed to save cleared state: %v", err)
 	}
 
-	// Now trigger a normal review — with caches cleared it will re-run everything
-	return m.triggerAIReview()
+	// Now run the PR review — with caches cleared it will re-run everything
+	return m.startPRReview()
 }
 
 // SubmitReviewMsg is sent when a GitHub review submission completes.
@@ -3790,7 +4277,11 @@ type SubmitReviewMsg struct {
 
 // submitReviewToGitHub submits the current AI review as a formal GitHub review.
 func (m *Model) submitReviewToGitHub() tea.Cmd {
-	if m.reviewState == nil || m.reviewState.Review == nil || m.reviewState.Review.Structured == nil {
+	if !m.canSubmitReview() {
+		return nil
+	}
+	if reason := m.postBlockedReason(nil); reason != "" {
+		m.flashMsg = reason
 		return nil
 	}
 
@@ -3809,36 +4300,50 @@ func (m *Model) submitReviewToGitHub() tea.Cmd {
 		ghVerdict = "COMMENT"
 	}
 
+	m.startGitHubWrite()
 	return func() tea.Msg {
 		err := git.SubmitReview(prNumber, ghVerdict, body)
 		return SubmitReviewMsg{Err: err}
 	}
 }
 
-func (m *Model) jumpToUnreviewed(direction int) {
+// jumpToUnreviewed moves the tree cursor to the next (direction 1) or
+// previous (-1) unreviewed file, wrapping around. Files in collapsed
+// folders count too: their folders are expanded to show them. When there
+// is nowhere to go it returns a flash saying so.
+func (m *Model) jumpToUnreviewed(direction int) tea.Cmd {
 	if len(m.fileTree.flat) == 0 || m.reviewState == nil {
-		return
+		return nil
 	}
 
-	start := m.fileTree.cursor
-	n := len(m.fileTree.flat)
-
-	for i := 1; i < n; i++ {
-		idx := (start + i*direction + n) % n
-		if idx < 0 || idx >= n {
-			continue
-		}
-		entry := m.fileTree.flat[idx]
-		if entry.node.isDir || entry.node.isOverview || entry.node.isActions {
-			continue
-		}
-		// Check if unreviewed
-		if entry.node.status != state.StatusReviewed {
-			m.fileTree.cursor = idx
-			m.fileTree.ensureVisible()
-			return
+	// Every node in display order, visible or not. Slot n of the ring
+	// stands for the Overview/Actions rows above the first file.
+	var nodes []*treeNode
+	m.fileTree.walk(func(n *treeNode, _ string) { nodes = append(nodes, n) })
+	n := len(nodes)
+	start := n
+	var cur *treeNode
+	if c := m.fileTree.cursor; c >= 0 && c < len(m.fileTree.flat) {
+		cur = m.fileTree.flat[c].node
+	}
+	for i, node := range nodes {
+		if node == cur {
+			start = i
 		}
 	}
+
+	for i := 1; i <= n; i++ {
+		idx := ((start+i*direction)%(n+1) + n + 1) % (n + 1)
+		if idx == n || nodes[idx].isDir || nodes[idx].status == state.StatusReviewed {
+			continue
+		}
+		m.fileTree.selectByPath(nodes[idx].path)
+		return nil
+	}
+	if cur != nil && !cur.isDir && !cur.isOverview && !cur.isActions && cur.status != state.StatusReviewed {
+		return m.setFlash("No other unreviewed files")
+	}
+	return m.setFlash("All files reviewed")
 }
 
 // scrollDiffToLine scans the cached diff content and scrolls the viewport
@@ -3871,21 +4376,26 @@ func (m *Model) scrollDiffToLine(targetLine int) {
 	}
 
 	if bestOffset >= 0 {
-		// Center the target line in the viewport
-		vpHeight := m.diffViewport.Height()
-		offset := max(bestOffset-vpHeight/2, 0)
-		// Clamp to max scroll position to keep cursor calculation consistent
-		maxOffset := max(m.diffViewport.TotalLineCount()-vpHeight, 0)
-		if offset > maxOffset {
-			offset = maxOffset
-		}
-		m.diffViewport.SetYOffset(offset)
+		m.focusDiffRow(bestOffset)
+	}
+}
 
-		// Set diff cursor to the target line within the visible area
-		m.diffCursor = max(bestOffset-offset, 0)
-		if m.diffCursor >= vpHeight {
-			m.diffCursor = vpHeight - 1
-		}
+// focusDiffRow centers the diff viewport on content row and puts the
+// diff cursor on it.
+func (m *Model) focusDiffRow(row int) {
+	vpHeight := m.diffViewport.Height()
+	offset := max(row-vpHeight/2, 0)
+	// Clamp to max scroll position to keep cursor calculation consistent
+	maxOffset := max(m.diffViewport.TotalLineCount()-vpHeight, 0)
+	if offset > maxOffset {
+		offset = maxOffset
+	}
+	m.diffViewport.SetYOffset(offset)
+
+	// Set diff cursor to the target line within the visible area
+	m.diffCursor = max(row-offset, 0)
+	if m.diffCursor >= vpHeight {
+		m.diffCursor = vpHeight - 1
 	}
 }
 
@@ -3932,15 +4442,18 @@ func (m *Model) openFileAtLine(file string, line int) tea.Cmd {
 	m.cameFromFinding = true
 	m.focusedPane = PaneDiff
 	m.chatInput.Blur()
+	m.diffContent = "" // the previous file's rows; hunk/finding keys must not use them
 	m.setDiffContent(styleTextMuted.Render("Loading diff..."))
-	return fetchStyledDiff(
+	chatCmd := m.renderActiveAIView() // the chat follows the file (chatKey)
+	return tea.Batch(chatCmd, fetchStyledDiff(
 		m.pr.BaseRefName, m.pr.HeadRefName, file, m.contextLines,
 		false, m.useChroma, m.diffViewport.Width(),
-	)
+	))
 }
 
-func (m *Model) toggleReviewStatus() tea.Cmd {
-	path := m.fileTree.selectedPath()
+// toggleReviewStatus flips the reviewed status of the file at path: the
+// tree-cursor file from the file list, the shown file from the diff pane.
+func (m *Model) toggleReviewStatus(path string) tea.Cmd {
 	if path == "" || m.reviewState == nil {
 		return nil
 	}
@@ -3959,20 +4472,16 @@ func (m *Model) toggleReviewStatus() tea.Cmd {
 	}
 
 	// Update the tree node
-	if m.fileTree.cursor >= 0 && m.fileTree.cursor < len(m.fileTree.flat) {
-		m.fileTree.flat[m.fileTree.cursor].node.status = fs.Status
+	if node := m.fileTree.findNode(path); node != nil {
+		node.status = fs.Status
 	}
 
 	// If hideReviewed is active, rebuild the flat list so the file disappears/appears
 	if m.fileTree.hideReviewed {
-		m.fileTree.flatten()
-		if m.fileTree.cursor >= len(m.fileTree.flat) {
-			m.fileTree.cursor = len(m.fileTree.flat) - 1
+		if m.fileTree.revealed == path {
+			m.fileTree.revealed = "" // marked by hand: filter it like any other file
 		}
-		if m.fileTree.cursor < 0 {
-			m.fileTree.cursor = 0
-		}
-		m.fileTree.ensureVisible()
+		m.fileTree.refilter()
 	}
 
 	// Save state
@@ -3988,6 +4497,15 @@ func (m *Model) toggleReviewStatus() tea.Cmd {
 }
 
 // hasFileSelected returns true when the diff pane is showing an actual file diff.
+// escNavigatesBack reports whether Esc in the diff pane goes back to
+// where the user came from: the Review tab after a finding jump, the
+// Tasks tab from a task's output. Keep in step with the diff pane's
+// "esc" case.
+func (m *Model) escNavigatesBack() bool {
+	return m.focusedPane == PaneDiff && m.showAIPanel &&
+		(m.cameFromFinding || m.viewMode == viewModeTaskOutput)
+}
+
 func (m *Model) hasFileSelected() bool {
 	return m.viewMode == viewModeFile && m.selectedFile != ""
 }
@@ -4032,8 +4550,12 @@ func (m *Model) populateFileList(st *state.State) {
 		})
 	}
 
+	// Rebuilds (refresh, reload) keep the cursor, folders, filter and
+	// Actions status the user had; on first load this is the default view.
+	view := m.fileTree.saveView()
 	m.fileTree = newFileTree(files)
 	m.fileTree.height = m.contentHeight() - 2 // account for border
+	m.fileTree.restoreView(view)
 	// newFileTree leaves width at zero; let syncLayout populate it from
 	// the current column budget so the very first render after PR load
 	// doesn't see ft.width == 0 (which makes SelectableRow truncate to
@@ -4063,6 +4585,7 @@ func (m *Model) previewCurrentFile() tea.Cmd {
 		if m.viewMode == viewModeOverview {
 			return nil // already showing overview
 		}
+		m.cameFromFinding = false
 		m.selectedFile = ""
 		m.rawDiffContent = ""
 		m.viewMode = viewModeOverview
@@ -4073,13 +4596,14 @@ func (m *Model) previewCurrentFile() tea.Cmd {
 	}
 
 	if m.fileTree.selectedIsActions() {
+		m.cameFromFinding = false
 		m.selectedFile = ""
 		m.rawDiffContent = ""
 		m.viewMode = viewModeActions
 		m.setDiffContent(m.renderActionsView())
 		m.diffViewport.GotoTop()
 		m.diffCursor = 0
-		return nil
+		return m.renderActiveAIView()
 	}
 
 	path := m.fileTree.selectedPath()
@@ -4087,8 +4611,10 @@ func (m *Model) previewCurrentFile() tea.Cmd {
 		return nil
 	}
 
+	m.cameFromFinding = false
 	m.selectedFile = path
 	m.viewMode = viewModeFile
+	m.diffContent = "" // the previous file's rows; hunk/finding keys must not use them
 	m.setDiffContent(
 		styleTextMuted.Render("Loading diff..."))
 	chatCmd := m.renderActiveAIView()
@@ -4106,6 +4632,7 @@ func (m *Model) selectCurrentFile() tea.Cmd {
 	}
 
 	if m.fileTree.selectedIsOverview() {
+		m.cameFromFinding = false
 		m.selectedFile = ""
 		m.rawDiffContent = ""
 		m.viewMode = viewModeOverview
@@ -4116,13 +4643,14 @@ func (m *Model) selectCurrentFile() tea.Cmd {
 	}
 
 	if m.fileTree.selectedIsActions() {
+		m.cameFromFinding = false
 		m.selectedFile = ""
 		m.rawDiffContent = ""
 		m.viewMode = viewModeActions
 		m.setDiffContent(m.renderActionsView())
 		m.diffViewport.GotoTop()
 		m.diffCursor = 0
-		return nil
+		return m.renderActiveAIView()
 	}
 
 	path := m.fileTree.selectedPath()
@@ -4130,8 +4658,10 @@ func (m *Model) selectCurrentFile() tea.Cmd {
 		return nil
 	}
 
+	m.cameFromFinding = false
 	m.selectedFile = path
 	m.viewMode = viewModeFile
+	m.diffContent = "" // the previous file's rows; hunk/finding keys must not use them
 	m.setDiffContent(
 		styleTextMuted.Render("Loading diff..."))
 	chatCmd := m.renderActiveAIView()
@@ -4141,10 +4671,11 @@ func (m *Model) selectCurrentFile() tea.Cmd {
 
 // renderActiveAIView renders the currently selected AI panel tab for the current file.
 func (m *Model) renderActiveAIView() tea.Cmd {
-	// If a PR review is currently streaming and we're on the overview,
-	// show the live stream instead of static content.
-	if m.aiReviewPhase != "" && m.viewMode != viewModeFile {
-		m.updateChatViewWithStream()
+	// If a PR review is currently streaming and we're on the overview's
+	// Review tab, show the live stream instead of static content. The
+	// Chat tab still renders the PR chat, which can run alongside.
+	if m.aiReviewPhase != "" && m.viewMode != viewModeFile && m.aiPanelTab == tabReview {
+		m.updateReviewViewWithStream()
 		return nil
 	}
 	switch m.aiPanelTab {
@@ -4153,7 +4684,7 @@ func (m *Model) renderActiveAIView() tea.Cmd {
 			return m.renderReviewForFile(m.selectedFile)
 		}
 		// No review yet — show placeholder in the review viewport.
-		placeholder := styleTextMuted.Render("  No review yet — press R to start a review")
+		placeholder := styleTextMuted.Render("  No review yet — press a to start a review")
 		m.reviewViewport.SetContent(placeholder)
 		m.reviewViewport.GotoTop()
 		return nil
@@ -4161,7 +4692,7 @@ func (m *Model) renderActiveAIView() tea.Cmd {
 		// Rendered directly in View(), nothing to prepare.
 		return nil
 	default: // tabChat
-		return m.renderChatForFile(m.selectedFile)
+		return m.renderChatForFile(m.chatKey())
 	}
 }
 
@@ -4314,6 +4845,7 @@ func (m *Model) renderReviewForFile(filePath string) tea.Cmd {
 		}
 		synthetic := buildSyntheticReviewFromDeepFindings(deep)
 		m.validateReviewForTUI(synthetic)
+		synthetic = m.withResolved(synthetic)
 		stale := m.reviewState.IsReviewStale()
 		expanded := m.findingsExpanded
 		minSeverity := ""
@@ -4336,7 +4868,7 @@ func (m *Model) renderReviewForFile(filePath string) tea.Cmd {
 	// Check if we have structured review data
 	if review.Structured != nil {
 		m.validateReviewForTUI(review.Structured)
-		structured := review.Structured
+		structured := m.withResolved(review.Structured)
 		stale := m.reviewState.IsReviewStale()
 		minSeverity := ""
 		if m.reviewState.LastReview != nil {
@@ -4359,7 +4891,7 @@ func (m *Model) renderReviewForFile(filePath string) tea.Cmd {
 				log.Printf("Warning: failed to persist recovered structured review: %v", err)
 			}
 		}
-		structured := parsed
+		structured := m.withResolved(parsed)
 		stale := m.reviewState.IsReviewStale()
 		minSeverity := ""
 		if m.reviewState.LastReview != nil {
@@ -4401,9 +4933,13 @@ func (m *Model) rerenderReviewWithCursor() tea.Cmd {
 		structured = m.reviewState.Review.Structured
 	case len(m.reviewState.GetDeepFindings()) > 0:
 		structured = buildSyntheticReviewFromDeepFindings(m.reviewState.GetDeepFindings())
+		// Same findings as renderReviewForFile shows: the cursor
+		// index and the resolved keys refer to the validated list.
+		m.validateReviewForTUI(structured)
 	default:
 		return nil
 	}
+	structured = m.withResolved(structured)
 
 	width := m.reviewViewport.Width() - 2
 	stale := m.reviewState.IsReviewStale()
@@ -4420,6 +4956,38 @@ func (m *Model) rerenderReviewWithCursor() tea.Cmd {
 	m.scrollReviewToFinding(m.reviewCursor)
 
 	return nil
+}
+
+// withResolved returns a copy of r whose findings carry the resolved
+// marks saved in the PR state (see setFindingResolved).
+func (m *Model) withResolved(r *state.ReviewOutput) *state.ReviewOutput {
+	if r == nil || m.reviewState == nil {
+		return r
+	}
+	out := *r
+	out.Findings = make([]state.ReviewFinding, len(r.Findings))
+	for i, f := range r.Findings {
+		f.Resolved = m.reviewState.IsFindingResolved(findingKey(f))
+		out.Findings[i] = f
+	}
+	return &out
+}
+
+// setFindingResolved marks f resolved or not in the PR state, saved so
+// the mark survives re-renders and restarts, and in m.reviewFindings.
+func (m *Model) setFindingResolved(f state.ReviewFinding, resolved bool) {
+	key := findingKey(f)
+	if m.reviewState != nil {
+		m.reviewState.SetFindingResolved(key, resolved)
+		if err := state.Save(m.reviewState); err != nil {
+			log.Printf("Warning: failed to save resolved finding: %v", err)
+		}
+	}
+	for i := range m.reviewFindings {
+		if findingKey(m.reviewFindings[i]) == key {
+			m.reviewFindings[i].Resolved = resolved
+		}
+	}
 }
 
 // scrollReviewToFinding scrolls the review viewport so the selected
@@ -4463,9 +5031,22 @@ func (m *Model) scrollReviewToFinding(idx int) {
 }
 
 func (m *Model) renderChatForFile(filePath string) tea.Cmd {
+	// The input shows only while this chat has no reply in flight, so
+	// switching chats can flip it.
+	m.syncLayout()
+
 	if m.reviewState == nil {
 		m.chatViewport.SetContent(
 			styleTextMuted.Render("No chat history"))
+		return nil
+	}
+
+	// A chat with a reply in flight shows its history plus its own
+	// live reply. Rebuild the history: it may have been rendered at
+	// another width.
+	if run := m.chatRuns[filePath]; run != nil {
+		run.historyCache = ""
+		m.updateChatViewOnly()
 		return nil
 	}
 
@@ -4486,14 +5067,16 @@ func (m *Model) renderChatForFile(filePath string) tea.Cmd {
 		} else {
 			hint += " about this PR."
 		}
-		m.chatViewport.SetContent(styleTextMuted.Render(hint))
-		m.chatViewport.GotoTop()
+		m.setChatContent(filePath, styleTextMuted.Render(hint))
 		return nil
 	}
 
-	// Show placeholder immediately, render markdown async
-	m.chatViewport.SetContent(
-		styleTextMuted.Render("Loading chat..."))
+	// Show placeholder immediately when opening another chat, render
+	// markdown async. Redrawing the chat on screen keeps its content
+	// until the render lands, so it doesn't flash or lose its scroll.
+	if filePath != m.chatViewKey {
+		m.setChatContent(filePath, styleTextMuted.Render("Loading chat..."))
+	}
 
 	// Copy what we need for the goroutine
 	width := m.chatViewport.Width() - 2
@@ -4507,7 +5090,7 @@ func (m *Model) renderChatForFile(filePath string) tea.Cmd {
 			switch msg.Role {
 			case "user":
 				b.WriteString(styleAccentBlueBold.Render("You") + "\n")
-				b.WriteString(wrapStyled(styleTextSecondary, msg.Content, width) + "\n\n")
+				b.WriteString(wrapStyled(styleTextSecondary, msg.Shown(), width) + "\n\n")
 			case "assistant":
 				b.WriteString(styleAccentMauveBold.Render("AI") + "\n")
 				b.WriteString(renderMarkdown(msg.Content, width) + "\n\n")
@@ -4683,10 +5266,11 @@ func (m *Model) syncLayout() {
 	if cols[2] > 2 {
 		cw := cols[2] - 2
 		chatInputH := 3
-		// Chat input is visible only on Tab 2 (Chat) when not streaming.
-		// On any other tab, or during AI streaming, the input is hidden
-		// and the viewport gets the full content height.
-		inputVisible := m.aiPanelTab == tabChat && !m.aiStreaming
+		// Chat input is visible only on Tab 2 (Chat) when the chat on
+		// screen has no reply in flight. On any other tab, or while
+		// that chat streams, the input is hidden and the viewport gets
+		// the full content height.
+		inputVisible := m.aiPanelTab == tabChat && !m.chatStreaming()
 		var chatVpH int
 		if inputVisible {
 			// renderPane clips to contentH = ih - 2 (borders)
@@ -4698,8 +5282,14 @@ func (m *Model) syncLayout() {
 		if chatVpH < 1 {
 			chatVpH = 1
 		}
+		// A chat pinned to the bottom stays pinned when the input
+		// shows or hides (resizing alone would leave it short of it).
+		chatAtBottom := m.chatViewport.AtBottom()
 		m.chatViewport.SetWidth(cw)
 		m.chatViewport.SetHeight(chatVpH)
+		if chatAtBottom {
+			m.chatViewport.GotoBottom()
+		}
 		m.chatInput.SetWidth(cw)
 		m.chatInput.SetHeight(chatInputH)
 
@@ -4957,6 +5547,10 @@ func (m Model) View() tea.View {
 	v := tea.NewView(m.render())
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
+	if m.mouseOff {
+		// F2: the terminal selects text again
+		v.MouseMode = tea.MouseModeNone
+	}
 	return v
 }
 
@@ -5096,10 +5690,10 @@ func (m Model) render() string {
 		case tabTasks:
 			chatBody = m.renderTasksTab(cw)
 		case tabChat:
-			// Hide the chat input while an AI stream is running. Input
-			// handling already gates on !aiStreaming, but the field
+			// Hide the chat input while this chat streams. Input
+			// handling already gates on !chatStreaming(), but the field
 			// would otherwise be visible-but-dead, which is confusing.
-			if m.aiStreaming {
+			if m.chatStreaming() {
 				chatBody = m.chatViewport.View()
 			} else {
 				inputLabel := m.renderChatInputLabel(cw)
@@ -5176,6 +5770,16 @@ func (m Model) render() string {
 	// Flash message: show briefly in the footer area
 	if m.flashMsg != "" {
 		return bottomOverlay(base, styleAccentGreen.Render(m.flashMsg), m.width, m.height)
+	}
+	if m.flashErr != "" {
+		return bottomOverlay(base, styleAccentRed.Render(m.flashErr), m.width, m.height)
+	}
+	if m.githubPosting {
+		// Up for the whole post, not cleared by keys or a timer
+		return bottomOverlay(base, styleAccentGreen.Render("Posting to GitHub…"), m.width, m.height)
+	}
+	if m.refreshing {
+		return bottomOverlay(base, styleTextMuted.Render("Refreshing…"), m.width, m.height)
 	}
 
 	return base
@@ -5370,51 +5974,8 @@ func (m Model) viewHeader() string {
 func (m Model) viewFooter() string {
 	separator := styleTextSubtle.Render(strings.Repeat("─", m.width))
 
-	// Minimal footer — context-sensitive essentials + ? for full help
-	bindings := []struct{ key, desc string }{}
-
-	switch m.focusedPane {
-	case PaneFileList:
-		bindings = append(bindings,
-			struct{ key, desc string }{"j/k", "navigate"},
-			struct{ key, desc string }{"Enter", "select"},
-			struct{ key, desc string }{"Space", "reviewed"},
-		)
-	case PaneDiff:
-		bindings = append(bindings,
-			struct{ key, desc string }{"j/k", "select line"},
-			struct{ key, desc string }{"c", "comment"},
-		)
-	case PaneChat:
-		if m.aiPanelTab == tabReview {
-			bindings = append(bindings,
-				struct{ key, desc string }{"j/k", "findings"},
-				struct{ key, desc string }{"Enter", "jump"},
-			)
-		} else if m.aiPanelTab == tabChat {
-			bindings = append(bindings,
-				struct{ key, desc string }{"Enter", "send"},
-			)
-		}
-	}
-
-	if m.aiStreaming {
-		bindings = append(bindings,
-			struct{ key, desc string }{"Esc", "cancel AI"},
-		)
-	} else {
-		bindings = append(bindings,
-			struct{ key, desc string }{"a", "ai review"},
-		)
-	}
-
-	bindings = append(bindings,
-		struct{ key, desc string }{"?", "help"},
-		struct{ key, desc string }{"q", "quit"},
-	)
-
 	var parts []string
-	for _, b := range bindings {
+	for _, b := range m.footerBindings() {
 		k := footerKeyStyle.Render(b.key)
 		d := footerDescStyle.Render(" " + b.desc)
 		parts = append(parts, k+d)
@@ -5428,4 +5989,91 @@ func (m Model) viewFooter() string {
 	}
 
 	return separator + "\n" + line
+}
+
+// footerBindings is the footer's minimal key list: context-sensitive
+// essentials + help, each only where Update acts on it (a key typed into
+// the chat or comment box, or refused here, isn't advertised).
+func (m Model) footerBindings() []helpBinding {
+	var bindings []helpBinding
+
+	// First, so truncation never hides it (a flash would clear on the
+	// next key)
+	if len(m.taskPrompts) > 0 && m.permissionOverlay == nil && m.questionOverlay == nil {
+		bindings = append(bindings, hb("Ctrl+O", "OpenCode needs input", "ctrl+o"))
+	}
+
+	if m.commenting {
+		if m.githubPosting && !m.commentInput.Focused() {
+			// This draft is being posted: every other key is refused
+			return append(bindings, hb("F1", "help", "f1"))
+		}
+		// The comment box takes every other key as text
+		return append(bindings,
+			hb("Ctrl+S", "post", "ctrl+s"),
+			hb("Esc", "cancel", "esc"),
+			hb("F1", "help", "f1"),
+		)
+	}
+
+	switch m.focusedPane {
+	case PaneFileList:
+		bindings = append(bindings,
+			hb("j/k", "navigate", "j", "k"),
+			hb("Enter", "select", "enter"),
+		)
+		if !m.fileTree.selectedIsOverview() && !m.fileTree.selectedIsActions() {
+			bindings = append(bindings, hb("Space", "reviewed", "space"))
+		}
+	case PaneDiff:
+		bindings = append(bindings, hb("j/k", "select line", "j", "k"))
+		// As the "c" case: a file line under the cursor, posting allowed
+		if m.hasFileSelected() && m.getDiffCursorInfo().line > 0 && m.postBlockedReason(nil) == "" {
+			bindings = append(bindings, hb("c", "comment", "c"))
+		}
+	case PaneChat:
+		switch m.aiPanelTab {
+		case tabReview:
+			if len(m.reviewFindings) > 0 {
+				bindings = append(bindings,
+					hb("j/k", "findings", "j", "k"),
+					hb("Enter", "jump", "enter"),
+				)
+			}
+		case tabTasks:
+			if len(m.tasks) > 0 {
+				bindings = append(bindings,
+					hb("j/k", "tasks", "j", "k"),
+					hb("Enter", "output", "enter"),
+				)
+			}
+		case tabChat:
+			if !m.chatStreaming() && !m.refreshing && strings.TrimSpace(m.chatInput.Value()) != "" {
+				bindings = append(bindings, hb("Enter", "send", "enter"))
+			}
+		}
+	}
+
+	if !m.escNavigatesBack() && (m.chatStreaming() || (m.reviewRunning && m.reviewCancelFn != nil)) {
+		bindings = append(bindings, hb("Esc", "cancel AI", "esc"))
+	}
+	if m.focusedPane != PaneChat && !m.reviewBusy() && !m.refreshing {
+		// Say what `a` runs here: the target's file review or the PR's.
+		desc := "review PR"
+		if m.reviewTarget() != "" {
+			desc = "review file"
+		}
+		bindings = append(bindings, hb("a", desc, "a"))
+	}
+
+	if m.focusedPane == PaneChat && m.aiPanelTab == tabChat {
+		// "?" is typed into the message here
+		bindings = append(bindings, hb("F1", "help", "f1"))
+	} else {
+		bindings = append(bindings, hb("?", "help", "?"))
+	}
+	if m.focusedPane != PaneChat {
+		bindings = append(bindings, hb("q", "quit", "q"))
+	}
+	return bindings
 }

@@ -74,15 +74,13 @@ func TestViewportIsolation_ReviewDoesNotTouchChat(t *testing.T) {
 	const chatMarker = "<<chat-history-marker>>"
 	m.chatViewport.SetContent(chatMarker)
 
-	// Drive a review update via the tracker: setting up the phase
-	// tracker with a recognisable detail routes the new phase view
-	// into reviewViewport.
+	// Drive a review update through the review's own progress
+	// message: a recognisable detail routes the new phase view into
+	// reviewViewport.
 	m.aiReviewPhase = "batch"
-	m.aiStreaming = true
+	m.reviewRunning = true
 	m.reviewProgress.Start(defaultReviewPhases())
-	m.reviewProgress.Activate("phase1")
-	m.reviewProgress.SetDetail("phase1", "RVMARK")
-	m.updateChatViewWithStream()
+	m = updateMsg(m, AIReviewPhaseMsg{Phase: "phase1", Status: "RVMARK"})
 
 	// reviewViewport should contain the review phase content.
 	got := m.reviewViewport.View()
@@ -98,19 +96,23 @@ func TestViewportIsolation_ReviewDoesNotTouchChat(t *testing.T) {
 
 // TestViewportIsolation_ChatDoesNotTouchReview is the mirror: a chat-
 // stream update must land in chatViewport and leave reviewViewport's
-// content untouched.
+// content untouched — even while a PR review runs alongside.
 func TestViewportIsolation_ChatDoesNotTouchReview(t *testing.T) {
 	m := newTestModel(t)
+	m.aiPanelTab = tabChat
 
 	// Seed reviewViewport with a known marker.
 	const reviewMarker = "<<review-content-marker>>"
 	m.reviewViewport.SetContent(reviewMarker)
 
-	// Drive a chat-stream update (no review phase set → routes to chat).
-	m.aiReviewPhase = ""
-	m.aiStreaming = true
-	m.aiStreamBuffer = "stream content from chat"
-	m.updateChatViewWithStream()
+	// A review is running; chat tokens must still route to chat.
+	m.reviewRunning = true
+	m.reviewProgress.Start(defaultReviewPhases())
+
+	// Drive a chat-stream update for the PR chat's run.
+	m.chatRuns[""] = &chatRun{reqID: 1}
+	m = updateMsg(m, AIChatDeltaMsg{ChatKey: "", ReqID: 1, Token: "stream content from chat"})
+	m = updateMsg(m, aiStreamTickMsg{key: ""})
 
 	// chatViewport should contain the chat stream content.
 	if !strings.Contains(m.chatViewport.View(), "stream content from chat") {
@@ -124,13 +126,10 @@ func TestViewportIsolation_ChatDoesNotTouchReview(t *testing.T) {
 }
 
 // TestChatInputHiddenDuringStreaming pins the cosmetic-but-important
-// guarantee that the chat input does not show during AI streaming on
-// the Chat tab. Without this, users see an input field that looks
-// active but doesn't accept input (the handler gates on !aiStreaming).
-//
-// We assert by comparing the number of lines in View() output: when
-// the input is rendered the chat pane reserves space for the input
-// label + textarea, so the view is taller. Hiding the input shrinks it.
+// guarantee that the chat input does not show while the chat on screen
+// streams. Without this, users see an input field that looks active
+// but doesn't accept input (the handler gates on !chatStreaming()).
+// The input is per chat: another chat's run must not hide it.
 func TestChatInputHiddenDuringStreaming(t *testing.T) {
 	m := newTestModel(t)
 	m.aiPanelTab = tabChat
@@ -139,8 +138,9 @@ func TestChatInputHiddenDuringStreaming(t *testing.T) {
 	m.syncLayout()
 
 	// Sanity: when not streaming, the focused "Enter to send" label
-	// is visible (it's rendered above the input textarea).
-	m.aiStreaming = false
+	// is visible (it's rendered above the input textarea). A reply in
+	// flight in another chat doesn't change that.
+	m.chatRuns["cmd/main.go"] = &chatRun{reqID: 1}
 	m.syncLayout()
 	out := m.render()
 	if !strings.Contains(out, "Enter to send") {
@@ -149,7 +149,7 @@ func TestChatInputHiddenDuringStreaming(t *testing.T) {
 
 	// Streaming → input must be hidden. The label renders only when
 	// the input is rendered alongside, so its absence is the signal.
-	m.aiStreaming = true
+	m.chatRuns[m.chatKey()] = &chatRun{reqID: 2}
 	m.syncLayout()
 	out = m.render()
 	if strings.Contains(out, "Enter to send") {
@@ -212,14 +212,18 @@ func runeKey(r rune) tea.KeyPressMsg {
 
 // namedKeys maps the key names used by skey to their v2 key codes.
 var namedKeys = map[string]rune{
-	"tab":   tea.KeyTab,
-	"enter": tea.KeyEnter,
-	"esc":   tea.KeyEsc,
-	"space": tea.KeySpace,
-	"up":    tea.KeyUp,
-	"down":  tea.KeyDown,
-	"left":  tea.KeyLeft,
-	"right": tea.KeyRight,
+	"tab":    tea.KeyTab,
+	"enter":  tea.KeyEnter,
+	"esc":    tea.KeyEsc,
+	"space":  tea.KeySpace,
+	"up":     tea.KeyUp,
+	"down":   tea.KeyDown,
+	"left":   tea.KeyLeft,
+	"right":  tea.KeyRight,
+	"pgup":   tea.KeyPgUp,
+	"pgdown": tea.KeyPgDown,
+	"home":   tea.KeyHome,
+	"end":    tea.KeyEnd,
 }
 
 // skey sends a special key to the model, named the way the model
@@ -749,7 +753,7 @@ func TestOverlay_ModelPickerBlockedInChat(t *testing.T) {
 
 func TestOverlay_ModelPickerBlockedWhileStreaming(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
+	m.chatRuns["cmd/main.go"] = &chatRun{reqID: 1} // a reply in flight in any chat
 
 	m = key(m, 'm')
 	if m.showModelPicker {
@@ -925,25 +929,28 @@ func TestContextLines_NoChangeFromFileList(t *testing.T) {
 // ── AI streaming guard tests ────────────────────────────────────────────
 
 func TestAIStreaming_EscCancels(t *testing.T) {
-	cancelled := false
+	cancelled, otherCancelled := false, false
 	m := newTestModel(t)
-	m.aiStreaming = true
-	m.aiCancelFn = func() { cancelled = true }
+	m.chatRuns[m.chatKey()] = &chatRun{reqID: 1, cancel: func() { cancelled = true }}
+	m.chatRuns["cmd/main.go"] = &chatRun{reqID: 2, cancel: func() { otherCancelled = true }}
 
 	m = skey(m, "esc")
 	if !cancelled {
 		t.Error("esc during streaming should call cancel function")
 	}
-	if m.aiStreaming {
-		t.Error("aiStreaming should be false after cancel")
+	if m.chatStreaming() {
+		t.Error("the viewed chat should not be streaming after cancel")
+	}
+	// Esc cancels only the chat on screen; another file's reply keeps going.
+	if otherCancelled || m.chatRuns["cmd/main.go"] == nil {
+		t.Error("esc must not cancel another chat's run")
 	}
 }
 
 func TestAIStreaming_CtrlCCancels(t *testing.T) {
 	cancelled := false
 	m := newTestModel(t)
-	m.aiStreaming = true
-	m.aiCancelFn = func() { cancelled = true }
+	m.chatRuns[m.chatKey()] = &chatRun{reqID: 1, cancel: func() { cancelled = true }}
 
 	m = skey(m, "ctrl+c")
 	if !cancelled {
@@ -953,8 +960,7 @@ func TestAIStreaming_CtrlCCancels(t *testing.T) {
 
 func TestAIStreaming_BlocksOtherKeys(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
-	m.aiCancelFn = func() {} // noop
+	m.chatRuns[m.chatKey()] = &chatRun{reqID: 1, cancel: func() {}} // noop
 	m.focusedPane = PaneChat
 
 	// Enter should be blocked in Chat during streaming
@@ -1154,7 +1160,7 @@ func TestPanelToggle_HidingResetsFocus(t *testing.T) {
 
 func TestReviewDone_PopulatesState(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
+	m.reviewRunning = true
 
 	structured := &state.ReviewOutput{
 		Summary: "Code review complete",
@@ -1178,15 +1184,15 @@ func TestReviewDone_PopulatesState(t *testing.T) {
 		Structured: structured,
 	}
 
-	m = updateMsg(m, AIChatDoneMsg{
+	m = updateMsg(m, AIReviewDoneMsg{
 		FullResponse:     "Full review text",
 		Review:           review,
 		StructuredReview: structured,
 		FileFindings:     map[string]string{"cmd/main.go": "issue found"},
 	})
 
-	if m.aiStreaming {
-		t.Error("aiStreaming should be false after AIChatDoneMsg")
+	if m.reviewRunning {
+		t.Error("reviewRunning should be false after AIReviewDoneMsg")
 	}
 	if m.reviewState.Review == nil {
 		t.Error("review should be saved to state")
@@ -1198,7 +1204,7 @@ func TestReviewDone_PopulatesState(t *testing.T) {
 
 func TestReviewDone_SwitchesToReviewTab(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
+	m.reviewRunning = true
 	m.aiPanelTab = 1 // chat tab
 
 	review := &state.AIReview{
@@ -1209,7 +1215,7 @@ func TestReviewDone_SwitchesToReviewTab(t *testing.T) {
 		},
 	}
 
-	m = updateMsg(m, AIChatDoneMsg{
+	m = updateMsg(m, AIReviewDoneMsg{
 		FullResponse:     "text",
 		Review:           review,
 		StructuredReview: review.Structured,
@@ -1222,15 +1228,15 @@ func TestReviewDone_SwitchesToReviewTab(t *testing.T) {
 
 func TestReviewDone_ErrorPreservesStreaming(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
+	m.reviewRunning = true
 
-	m = updateMsg(m, AIChatDoneMsg{
+	m = updateMsg(m, AIReviewDoneMsg{
 		Err: nil,
 	})
 
 	// Even with no review data, streaming should be cleared
-	if m.aiStreaming {
-		t.Error("aiStreaming should be false after AIChatDoneMsg even without review")
+	if m.reviewRunning {
+		t.Error("reviewRunning should be false after AIReviewDoneMsg even without review")
 	}
 }
 
@@ -1371,16 +1377,20 @@ func TestRefreshKey_OnlyFromFileList(t *testing.T) {
 	// 'o' from Diff pane should not trigger refresh
 	m.focusedPane = PaneDiff
 	m = key(m, 'o')
-	if m.loading {
+	if m.refreshing {
 		t.Error("o should not trigger refresh from Diff pane")
 	}
 
-	// 'o' from FileList should trigger refresh
+	// 'o' from FileList should trigger a background refresh, not the
+	// full-screen splash (m.loading), so the user keeps their view.
 	m.focusedPane = PaneFileList
 	updated, cmd := m.Update(runeKey('o'))
 	m = updated.(Model)
-	if !m.loading {
-		t.Error("o from FileList should trigger loading state")
+	if !m.refreshing {
+		t.Error("o from FileList should start a refresh")
+	}
+	if m.loading {
+		t.Error("refresh must not show the loading splash")
 	}
 	if cmd == nil {
 		t.Error("o should produce a command to fetch PR")
@@ -1390,24 +1400,33 @@ func TestRefreshKey_OnlyFromFileList(t *testing.T) {
 func TestRefreshKey_BlockedDuringLoading(t *testing.T) {
 	m := newTestModel(t)
 	m.focusedPane = PaneFileList
-	m.loading = true
 
-	m = key(m, 'o')
-	// Should not change loading state or produce duplicate fetches
-	if m.loadingMsg != "" {
-		// loadingMsg is only set when 'o' triggers a fresh refresh
-		// Since we were already loading, it shouldn't change
+	// Initial load in flight, or a refresh already running: no second fetch.
+	for _, setup := range []func(*Model){
+		func(m *Model) { m.loading = true },
+		func(m *Model) { m.refreshing = true; m.refreshOldOid = "old" },
+	} {
+		mm := m
+		setup(&mm)
+		before := mm.refreshOldOid
+		updated, cmd := mm.Update(runeKey('o'))
+		mm = updated.(Model)
+		if cmd != nil {
+			t.Error("o must not start another fetch while one is running")
+		}
+		if mm.refreshOldOid != before {
+			t.Errorf("refreshOldOid changed to %q; a running fetch was disturbed", mm.refreshOldOid)
+		}
 	}
 }
 
 func TestRefreshKey_BlockedDuringStreaming(t *testing.T) {
 	m := newTestModel(t)
 	m.focusedPane = PaneFileList
-	m.aiStreaming = true
+	m.chatRuns["cmd/main.go"] = &chatRun{reqID: 1} // a reply in flight in any chat
 
-	initialLoading := m.loading
 	m = key(m, 'o')
-	if m.loading != initialLoading {
+	if m.refreshing || m.loading {
 		t.Error("o should not trigger refresh while AI is streaming")
 	}
 }
@@ -1460,14 +1479,14 @@ func TestReviewTrigger_BlockedInChat(t *testing.T) {
 	m.focusedPane = PaneChat
 
 	m = key(m, 'a')
-	if m.aiStreaming {
+	if m.aiRunning() {
 		t.Error("'a' should not start review from Chat pane")
 	}
 }
 
 func TestReviewTrigger_BlockedWhileStreaming(t *testing.T) {
 	m := newTestModel(t)
-	m.aiStreaming = true
+	m.reviewRunning = true
 
 	m = key(m, 'a')
 	// Should not start a second review

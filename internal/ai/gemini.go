@@ -168,6 +168,9 @@ func (g *GeminiProvider) StreamChat(ctx context.Context, req ChatRequest) (<-cha
 	}
 
 	nativeReq := g.toNativeRequest(req)
+	if budget, ok := thinkingBudgetFrom(ctx); ok {
+		nativeReq.GenerationConfig.ThinkingConfig = thinkingConfig(budget)
+	}
 
 	body, err := json.Marshal(nativeReq)
 	if err != nil {
@@ -437,14 +440,21 @@ func (g *GeminiProvider) buildGenConfig() *geminiGenConfig {
 		cfg.Temperature = &t
 	}
 
-	if g.ModelConfig.ThinkingBudget > 0 {
-		cfg.ThinkingConfig = &geminiThinkingConfig{
-			IncludeThoughts: true,
-			ThinkingBudget:  g.ModelConfig.ThinkingBudget,
-		}
-	}
+	cfg.ThinkingConfig = thinkingConfig(g.ModelConfig.ThinkingBudget)
 
 	return cfg
+}
+
+// thinkingConfig returns the thinkingConfig for budget; nil (thinking
+// off) when budget is not positive.
+func thinkingConfig(budget int) *geminiThinkingConfig {
+	if budget <= 0 {
+		return nil
+	}
+	return &geminiThinkingConfig{
+		IncludeThoughts: true,
+		ThinkingBudget:  budget,
+	}
 }
 
 // convertToolDefs translates canonical ToolDefs to Gemini's native format.

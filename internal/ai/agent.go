@@ -218,6 +218,7 @@ func (a *Agent) ChatStream(ctx context.Context, systemPrompt string, messages []
 	// their own tool loop (Claude Code) get an empty substitution so
 	// they aren't told to call tools that don't exist in their env.
 	systemPrompt = ResolveTools(systemPrompt, a.provider)
+	ctx = a.withOwnThinkingBudget(ctx)
 
 	// Convert simple Messages to ProviderMessages
 	provMsgs := make([]ProviderMessage, 0, len(messages))
@@ -580,15 +581,42 @@ func (a *Agent) ModelName() string {
 	return a.provider.ModelID()
 }
 
-// SetThinkingBudget changes the thinking budget on the current provider.
-// Used to reduce thinking for chat vs review.
-func (a *Agent) SetThinkingBudget(budget int) {
-	switch p := a.provider.(type) {
-	case *GeminiProvider:
-		p.ModelConfig.ThinkingBudget = budget
-	case *OpenAIProvider:
-		p.ModelConfig.ThinkingBudget = budget
+type clientThinkingBudgetKey struct{}
+
+type clientThinkingBudget struct {
+	client Client
+	budget int
+}
+
+// WithThinkingBudget returns a child context whose calls through client
+// use budget as their thinking budget instead of the provider's
+// configured one (e.g. lower for chat, higher for review). Carrying it
+// per call, instead of writing it into the shared provider config,
+// keeps concurrent runs (a review and several chats) from racing on
+// that config or changing each other's budget mid-run. Only client's
+// calls get it: other clients the context reaches (the AOI client a PR
+// review shares it with) keep their configured budget.
+func WithThinkingBudget(ctx context.Context, client Client, budget int) context.Context {
+	return context.WithValue(ctx, clientThinkingBudgetKey{}, clientThinkingBudget{client: client, budget: budget})
+}
+
+type thinkingBudgetKey struct{}
+
+// withOwnThinkingBudget returns ctx carrying the budget WithThinkingBudget
+// set for a, if any, in the form providers read (thinkingBudgetFrom).
+func (a *Agent) withOwnThinkingBudget(ctx context.Context) context.Context {
+	tb, ok := ctx.Value(clientThinkingBudgetKey{}).(clientThinkingBudget)
+	if !ok || tb.client != Client(a) {
+		return ctx
 	}
+	return context.WithValue(ctx, thinkingBudgetKey{}, tb.budget)
+}
+
+// thinkingBudgetFrom returns this provider call's budget, if any (see
+// withOwnThinkingBudget).
+func thinkingBudgetFrom(ctx context.Context) (int, bool) {
+	b, ok := ctx.Value(thinkingBudgetKey{}).(int)
+	return b, ok
 }
 
 // SetHeadRef configures the git ref used for file reading tools.

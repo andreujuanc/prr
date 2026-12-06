@@ -31,6 +31,7 @@ func allEmbeddedPrompts() map[string]string {
 		"ReviewBatchPrompt":      ReviewBatchPrompt,
 		"ReviewSynthesisPrompt":  ReviewSynthesisPrompt,
 		"ChatPrompt":             ChatPrompt,
+		"ChatFilePrompt":         ChatFilePrompt,
 		"ReviewIndividualPrompt": ReviewIndividualPrompt,
 		"ReviewGroupedPrompt":    ReviewGroupedPrompt,
 		"AuditSynthesisPrompt":   AuditSynthesisPrompt,

@@ -89,7 +89,7 @@ func (t *reviewPhaseTracker) Fail(name string) {
 // phase is failed instead, so the error is always visible somewhere
 // in the rendered phase list rather than swallowed.
 //
-// Used by the AIChatDoneMsg handler when a review run errors out so
+// Used by the AIReviewDoneMsg handler when a review run errors out so
 // the user sees the failure in the Review tab they were watching,
 // instead of the tab going silent while the error gets written to
 // the chat view they aren't looking at.

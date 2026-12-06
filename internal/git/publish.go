@@ -1,10 +1,8 @@
 package git
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 )
 
 // ReviewFindingComment is a single inline comment for a batch review submission.
@@ -30,18 +28,12 @@ func SubmitReviewWithFindings(prNumber, commitSHA, body string, comments []Revie
 		return fmt.Errorf("marshal review payload: %w", err)
 	}
 
-	cmd := exec.Command("gh", "api",
+	if _, err := runGHWrite(payloadBytes, "api",
 		fmt.Sprintf("repos/{owner}/{repo}/pulls/%s/reviews", prNumber),
 		"--method", "POST",
 		"--input", "-",
-	)
-	cmd.Stdin = bytes.NewReader(payloadBytes)
-
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("submit review: %v\n%s", err, stderr.String())
+	); err != nil {
+		return fmt.Errorf("submit review: %w", err)
 	}
 
 	return nil
@@ -49,13 +41,8 @@ func SubmitReviewWithFindings(prNumber, commitSHA, body string, comments []Revie
 
 // PostPRComment posts a general (non-line-specific) comment on a PR.
 func PostPRComment(prNumber, body string) error {
-	cmd := exec.Command("gh", "pr", "comment", prNumber, "--body", body)
-
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("post PR comment: %v\n%s", err, stderr.String())
+	if _, err := runGHWrite(nil, "pr", "comment", prNumber, "--body", body); err != nil {
+		return fmt.Errorf("post PR comment: %w", err)
 	}
 
 	return nil

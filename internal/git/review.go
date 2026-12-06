@@ -65,12 +65,8 @@ func SubmitReview(prNumber, verdict, body string) error {
 		args = append(args, "--body", body)
 	}
 
-	cmd := exec.Command("gh", args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("gh pr review failed: %v\n%s", err, stderr.String())
+	if _, err := runGHWrite(nil, args...); err != nil {
+		return fmt.Errorf("gh pr review failed: %w", err)
 	}
 
 	return nil

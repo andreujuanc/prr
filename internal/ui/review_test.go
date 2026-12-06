@@ -936,9 +936,9 @@ func TestLive_ReviewSequential(t *testing.T) {
 
 	msg := reviewBatchesSequential(ctx, agent, samplePRMeta, rawDiffs, "", rs, batches, rr)
 
-	done, ok := msg.(AIChatDoneMsg)
+	done, ok := msg.(AIReviewDoneMsg)
 	if !ok {
-		t.Fatalf("expected AIChatDoneMsg, got %T", msg)
+		t.Fatalf("expected AIReviewDoneMsg, got %T", msg)
 	}
 	if done.Err != nil {
 		t.Fatalf("review error: %v", done.Err)
@@ -1026,9 +1026,9 @@ func TestLive_ReviewMultiBatch(t *testing.T) {
 
 	msg := reviewBatchesSequential(ctx, agent, samplePRMeta, rawDiffs, "", rs, batches, rr)
 
-	done, ok := msg.(AIChatDoneMsg)
+	done, ok := msg.(AIReviewDoneMsg)
 	if !ok {
-		t.Fatalf("expected AIChatDoneMsg, got %T", msg)
+		t.Fatalf("expected AIReviewDoneMsg, got %T", msg)
 	}
 	if done.Err != nil {
 		t.Fatalf("review error: %v", done.Err)
@@ -1067,7 +1067,7 @@ func TestLive_ReviewCacheSkip(t *testing.T) {
 	// ── First run: populate cache ──────────────────────────────────────
 	rr1 := &testReporter{}
 	msg1 := reviewBatchesSequential(ctx, agent, samplePRMeta, rawDiffs, "", rs, batches, rr1)
-	done1, ok := msg1.(AIChatDoneMsg)
+	done1, ok := msg1.(AIReviewDoneMsg)
 	if !ok || done1.Err != nil {
 		t.Fatalf("first run failed: %v", done1.Err)
 	}
@@ -1083,7 +1083,7 @@ func TestLive_ReviewCacheSkip(t *testing.T) {
 	// ── Second run: should use cache ───────────────────────────────────
 	rr2 := &testReporter{}
 	msg2 := reviewBatchesSequential(ctx, agent, samplePRMeta, rawDiffs, "", rs, batches, rr2)
-	done2, ok := msg2.(AIChatDoneMsg)
+	done2, ok := msg2.(AIReviewDoneMsg)
 	if !ok || done2.Err != nil {
 		t.Fatalf("second run failed: %v", done2.Err)
 	}
@@ -1145,9 +1145,9 @@ func TestLive_ReviewParallel(t *testing.T) {
 
 	msg := reviewBatchesParallel(ctx, agent, samplePRMeta, rawDiffs, "", rs, batches, 2, rr)
 
-	done, ok := msg.(AIChatDoneMsg)
+	done, ok := msg.(AIReviewDoneMsg)
 	if !ok {
-		t.Fatalf("expected AIChatDoneMsg, got %T", msg)
+		t.Fatalf("expected AIReviewDoneMsg, got %T", msg)
 	}
 	if done.Err != nil {
 		t.Fatalf("parallel review error: %v", done.Err)
@@ -1184,9 +1184,9 @@ func TestLive_StreamMultiPassReview(t *testing.T) {
 	cmd := streamMultiPassReview(ctx, agent, nil, nil, samplePRMeta, rawDiffs, "", rs, 1, rr, "", "", 3, "", nil)
 	msg := cmd() // execute the tea.Cmd
 
-	done, ok := msg.(AIChatDoneMsg)
+	done, ok := msg.(AIReviewDoneMsg)
 	if !ok {
-		t.Fatalf("expected AIChatDoneMsg, got %T", msg)
+		t.Fatalf("expected AIReviewDoneMsg, got %T", msg)
 	}
 	if done.Err != nil {
 		t.Fatalf("streamMultiPassReview error: %v", done.Err)

@@ -30,7 +30,7 @@ const (
 type Task struct {
 	ID         int
 	Title      string              // short label e.g. "Fix: null check in auth.go:42"
-	FindingIdx int                 // index into m.reviewFindings
+	FindingKey string              // findingKey of the finding it fixes
 	Finding    state.ReviewFinding // snapshot of the finding at spawn time
 	StartedAt  time.Time
 	SessionID  string // OpenCode session ID
@@ -433,10 +433,10 @@ func taskTitle(f state.ReviewFinding) string {
 	return fmt.Sprintf("Fix: %s", title)
 }
 
-// hasRunningTaskForFinding checks if there's already a running task for the given finding index.
-func hasRunningTaskForFinding(tasks []*Task, findingIdx int) bool {
+// hasRunningTaskForFinding checks if there's already a running task for the finding with key.
+func hasRunningTaskForFinding(tasks []*Task, key string) bool {
 	for _, t := range tasks {
-		if t.FindingIdx == findingIdx && t.GetStatus() == TaskRunning {
+		if t.FindingKey == key && t.GetStatus() == TaskRunning {
 			return true
 		}
 	}
